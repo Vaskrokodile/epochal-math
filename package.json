@@ -12,6 +12,7 @@
     "bench": "npm --workspace=server run bench",
     "mcp": "npm --workspace=server run mcp",
     "build": "npm --workspace=server run build && npm --workspace=web run build",
+    "build:rust": "cargo build --release --manifest-path rust-core/Cargo.toml",
     "typecheck": "npm --workspace=server run typecheck && npm --workspace=web run typecheck",
     "test": "npm --workspace=server run test && npm --workspace=web run test"
   },

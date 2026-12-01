@@ -1,0 +1,12 @@
+[package]
+name = "epochal-math-core"
+version = "1.0.0"
+edition = "2021"
+description = "Zero-dependency native Rust accelerator for Epochal Math (batch AST math verification, fast PSLQ integer-relation detection, anti-homoglyph temporal leak scanning)"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

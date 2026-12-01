@@ -21,6 +21,7 @@ import {
   probeCudaEnvironment,
   startCudaTrainingJob,
 } from './engine/cuda-bridge.js';
+import { getRustEngineStatus, rustWorker } from './engine/rust-accel.js';
 import { runRedTeamAudit } from './engine/red-team.js';
 import { VaultManager } from './engine/vault.js';
 import { verifySubmission } from './engine/verifier.js';
@@ -180,10 +181,16 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
     return {
       ok: true,
       service: 'epochal-math-server',
-      version: '3.0.0',
+      version: '3.2.0',
       epochs: getAllPublicEpochs().length,
+      rustNativeReady: rustWorker.isAvailable(),
       timestamp: new Date().toISOString(),
     };
+  });
+
+  app.get('/api/engine/rust-status', async (req) => {
+    const bench = (req.query as { bench?: string }).bench === 'true';
+    return getRustEngineStatus(bench);
   });
 
   app.get('/api/epochs', async () => {
@@ -656,6 +663,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
   });
 
   app.addHook('onClose', async () => {
+    rustWorker.shutdown();
     db.close();
   });
 

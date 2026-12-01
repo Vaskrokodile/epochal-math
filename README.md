@@ -1,10 +1,30 @@
 # Epochal Math
 
-> Send AI agents back in time to the exact year a famous mathematical equation remained unsolved — with frozen archives, era-locked compute tools, cryptographically sealed Reverse-Engineering Vaults, and an in-browser WebGPU Transformer/LoRA/DPO trainer.
+> Send AI agents back in time to the exact year a famous mathematical equation remained unsolved — with frozen archives, era-locked discovery tools, parallel hypothesis Tree-Search, cryptographically sealed Reverse-Engineering Vaults, and both in-browser WebGPU and local NVIDIA CUDA (PyTorch / PEFT / TRL) training.
 
 Inspired by [Epochal](https://epochal.com/) for mathematics.
 
-## Key Features
+## What's New in v3.0
+
+- **Parallel Hypothesis Tree-Search Harness (`tree-search`)**: Spawns competing proof branches (`Naive / Heuristic`, `PSLQ + CAS Discovery`, `Analytical Derivation`), automatically falsifies & prunes dead branches, and harvests real on-policy failed trajectories into SQLite (`harvested_rollouts`) as **on-policy DPO negatives**.
+- **Mathematical Discovery Toolbelt (11 Era-Locked Tools)**:
+  - `find_relation` — bounded PSLQ-style integer-relation detector discovering exact combinations over $\{1, \pi, \pi^2, e, \ln 2, \sqrt{2}, \sqrt{3}, \gamma\}$ to $10^{-9}$ precision.
+  - `falsify_conjecture` — automated counterexample finder sweeping integers, rationals, primes, and boundary values.
+  - `cas_workspace` — stateful per-session CAS variable notebook (`assign`, `eval`, `list`) persisted across turns.
+  - `test_conjecture` — pre-submission dry-run mathematical & temporal self-verifier.
+- **Step-Level Session Forking (`POST /api/sessions/:id/fork`)**: Click `Fork@k` on any historical step to branch a new session from step $k$ and explore alternative proofs without starting over.
+- **Native Multi-Provider LLM Adapter**: First-class support for `OpenAI / DeepSeek / OpenRouter`, `Anthropic` (Messages API + thinking blocks), `Google Gemini` (native `generateContent`), and `Ollama` local models, with `reasoning_content` capture, configurable turn budgets, and automatic context compaction.
+- **Prompt-Masked SFT + Exact Bradley-Terry DPO (Frozen $\pi_{\text{ref}}$) + Chronological Transfer Eval**:
+  - Cross-entropy loss is computed strictly on assistant completion tokens (masking prompt tokens).
+  - Exact DPO gradient $\beta(1-\sigma(\beta[(\log \pi_\theta(y_w|x) - \log \pi_{\text{ref}}(y_w|x)) - (\log \pi_\theta(y_l|x) - \log \pi_{\text{ref}}(y_l|x))]))$ with a frozen reference policy $\pi_{\text{ref}}$, reporting live `VAL LOSS`, `DPO WIN RATE`, `DPO Margin`, and `Train on Past -> Eval on Held-Out Future` transfer loss.
+- **Local NVIDIA CUDA PyTorch/PEFT/TRL Bridge (`trainer-cuda/train_cuda.py`)**:
+  - Switch between **Browser WebGPU** and **Local CUDA PyTorch** directly in the Training Studio.
+  - Runs real GPU-accelerated **Prompt-Masked SFT**, **Exact Bradley-Terry DPO**, and **GRPO** on local NVIDIA GPUs using either `epochal-local-cuda` (1.5M-param CUDA Transformer with LoRA + frozen $\pi_{\text{ref}}$, zero download) or HuggingFace PEFT LoRA models (`SmolLM2-135M`, `Qwen2.5-0.5B`, `Qwen2.5-Math-1.5B`, `DeepSeek-R1-Distill-Qwen-1.5B`).
+- **Headless Benchmark CLI (`npm run bench`)**: Runs all 10 historical epochs headlessly and outputs per-epoch pass rates, tool budgets, harvested DPO counts, and JSON reports.
+
+---
+
+## Core Capabilities
 
 ### 1. Temporal Isolation & Anti-Memorization Sandbox
 - **10 Verifiable Historical Epochs (1535–1890)**:
@@ -21,17 +41,20 @@ Inspired by [Epochal](https://epochal.com/) for mathematics.
   - **Cognitive Leap Analysis & Step-by-Step Reverse-Engineered Derivation** (rendered with KaTeX).
   - **Interactive Breakthrough Lab**: Live epoch-specific simulators (Basel $\frac{\sin x}{x}$ infinite-product slider, Brachistochrone 4-bead gravity race, Königsberg clickable bridge parity editor, Cantor anti-diagonal builder, etc.).
   - **Causal Proof Reconstruction DAG with Agent Trajectory Overlay & Counterfactual Lemma Ablation**: Shows which historical nodes the agent independently matched (`Agent Alignment %`) and lets you disable prerequisite lemmas to run counterfactual experiments.
+  - **Multi-Format Training Corpus Export**: Generates Prompt-Masked SFT sequences, Combined Historical + On-Policy DPO preference pairs, Step-Level PRM labels, and GRPO verifier prompts.
 
-### 3. In-Browser WebGPU Transformer, LoRA & DPO Studio
-- **16×16 Shared-Memory Tiled WGSL Compute Shaders** (`matmul`, `matmulTransA`, `matmulTransB`, `adamwStep`) with `shader-f16` detection and a live `512³` GPU GFLOP/s micro-benchmark.
-- **Multi-Epoch Curriculum + Cosine LR Annealing + Auto-LR Finder + DPO Dead-End Contrastive Loss**: Train directly on unlocked SFT sequences and `(chosen: breakthrough, rejected: historical dead end)` preference pairs, or export `SFT .jsonl`, `DPO .jsonl`, and model checkpoints.
-- **Interactive Token-Probability & Attention-Head Inspector**: Click any generated proof token to inspect Top-5 next-token probabilities and context attention heatmaps.
-- **Persistent IndexedDB Checkpoints**: Save trained models across reloads and deploy them back inside any Time Portal under `WebGPU-Trained Local Model`.
+### 3. Dual-Compute Training Studio (Browser WebGPU + Local CUDA PyTorch)
+- **Browser WebGPU Engine**:
+  - **16×16 Shared-Memory Tiled WGSL Compute Shaders** (`matmul`, `matmulTransA`, `matmulTransB`, `adamwStep`) with `shader-f16` detection and a live `512³` GPU GFLOP/s micro-benchmark.
+  - Prompt-Masked SFT + Exact Bradley-Terry DPO with frozen $\pi_{\text{ref}}$, Cosine LR annealing, Auto-LR Finder, Chronological Transfer Eval, Interactive Token-Probability & Attention-Head Inspector, and persistent IndexedDB checkpoints.
+- **Local CUDA PyTorch Engine**:
+  - Auto-detects local Python + PyTorch CUDA GPUs (`/api/cuda/status`) and streams live training telemetry (`/api/cuda/jobs/:jobId`) into the UI.
+  - Supports `sft`, `dpo`, and `grpo` objectives with LoRA adapters and checkpoint export.
 
 ### 4. Agent Harness, Arena & MCP Server
-- **3 Agent Modes**: Built-in `Chronos-Local` symbolic research agent (zero API key required), OpenAI-compatible / local Ollama `live-llm`, and `WebGPU-Trained Local Model`.
-- **Benchmark Arena & Portable `.epochal.json` Replays**: Compare runs across eras and modes, and export full session trace bundles.
-- **Standalone MCP Server**: Expose all Time Portal tools over stdio JSON-RPC (`npm --workspace=server run mcp`) for external AI agents.
+- **4 Agent Modes**: `tree-search` (Parallel 3-Branch Tree-Search + PSLQ + Falsifier), `chronos-local` (single-path deterministic research agent), `live-llm` (OpenAI / Anthropic / Gemini / Ollama), and `webgpu-local` (deploy your trained in-browser checkpoint directly inside any Time Portal).
+- **Benchmark Arena & Portable `.epochal.json` Replays**: Compare runs across eras and modes, fork sessions at any step, and export full session trace bundles.
+- **Standalone MCP Server**: Expose all Time Portal tools over stdio JSON-RPC (`npm run mcp`) for external AI agents.
 
 ---
 
@@ -39,21 +62,24 @@ Inspired by [Epochal](https://epochal.com/) for mathematics.
 
 ```
 epochal-math/
-├── shared/types.ts                  # Shared strict TypeScript domain contracts
+├── shared/types.ts                  # Shared strict TypeScript domain contracts (v3.0)
 ├── server/                          # Fastify + Zod + Node 24 node:sqlite + AST-sandboxed mathjs
 │   ├── src/data/                    # Pre-cutoff archives & server-only sealed vaults
-│   ├── src/engine/                  # Temporal guard, era locks, verifier, red-team, vault, agent harness
+│   ├── src/engine/                  # Temporal guard, PSLQ/falsifier, tree-search, providers, CUDA bridge, verifier, vault
+│   ├── src/bench.ts                 # Headless 10-epoch benchmark CLI (`npm run bench`)
 │   ├── src/mcp.ts                   # Standalone Model Context Protocol (MCP) stdio server
-│   └── src/tests/                   # Verifier, temporal-guard, and full API lifecycle tests
+│   └── src/tests/                   # Verifier, temporal-guard, Tree-Search, DPO harvest & fork API tests
+├── trainer-cuda/                    # Local NVIDIA CUDA PyTorch / PEFT / TRL trainer
+│   └── train_cuda.py                # Prompt-Masked SFT, Exact DPO (frozen ref), and GRPO runner
 └── web/                             # React 19 + Vite + Tailwind CSS v4 + KaTeX + WebGPU WGSL
-    ├── src/webgpu/                  # WGSL shaders, GPU context, tokenizer, Transformer/LoRA, DPO trainer, IndexedDB
-    ├── src/components/              # Catalog, Time Portal, Breakthrough Simulators, ProofDAG, WebGPU Lab, Arena
-    └── src/tests/                   # Tokenizer, finite-difference gradient check, Auto-LR & DPO convergence tests
+    ├── src/webgpu/                  # WGSL shaders, GPU context, tokenizer, Transformer/LoRA, Exact DPO trainer, IndexedDB
+    ├── src/components/              # Catalog, Time Portal (Tree-Search/PSLQ/CAS/Fork), Simulators, ProofDAG, Dual-Compute Studio, Arena
+    └── src/tests/                   # Tokenizer, finite-difference gradient check, Auto-LR & Exact DPO tests
 ```
 
 ## Quick Start
 
-Requires **Node.js 24+** (uses built-in `node:sqlite`) and a WebGPU-enabled browser (Chrome/Edge) for hardware GPU acceleration (falls back cleanly to Float32 CPU kernels otherwise).
+Requires **Node.js 24+** (uses built-in `node:sqlite`) and a WebGPU-enabled browser (Chrome/Edge) for in-browser GPU acceleration (falls back cleanly to Float32 CPU kernels otherwise). For Local CUDA training, Python 3.10+ with `torch` (CUDA) is optional and auto-detected.
 
 ```bash
 npm install
@@ -63,7 +89,8 @@ npm run dev
 
 - **Web UI**: `http://127.0.0.1:5173` (or `5174` if `5173` is busy)
 - **API Server**: `http://127.0.0.1:4100`
-- **MCP Server (stdio)**: `npm --workspace=server run mcp`
+- **Headless Benchmark CLI**: `npm run bench` (or `npm run bench -- --mode=tree-search --epoch=basel-1734`)
+- **MCP Server (stdio)**: `npm run mcp`
 
 ## Verification
 
@@ -71,6 +98,7 @@ npm run dev
 npm run typecheck
 npm run test
 npm run build
+npm run bench
 ```
 
 ## License

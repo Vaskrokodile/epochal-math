@@ -9,6 +9,8 @@
   ],
   "scripts": {
     "dev": "concurrently -k -n server,web -c blue,cyan \"npm --workspace=server run dev\" \"npm --workspace=web run dev\"",
+    "bench": "npm --workspace=server run bench",
+    "mcp": "npm --workspace=server run mcp",
     "build": "npm --workspace=server run build && npm --workspace=web run build",
     "typecheck": "npm --workspace=server run typecheck && npm --workspace=web run typecheck",
     "test": "npm --workspace=server run test && npm --workspace=web run test"

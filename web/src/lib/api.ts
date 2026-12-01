@@ -1,9 +1,12 @@
 import type {
   AgentMode,
   AgentStreamEvent,
+  CudaEnvironmentStatus,
+  CudaJobStatus,
   DifficultyLevel,
   EpochId,
   EpochPublic,
+  LlmProviderKind,
   LockedVaultResponse,
   RedTeamAuditReport,
   ReplayBundle,
@@ -73,6 +76,18 @@ export async function createSession(params: {
   return parseJson<{ session: SessionRecord; epoch: EpochPublic }>(res);
 }
 
+export async function forkSessionAtStep(
+  sessionId: string,
+  upToStep: number,
+): Promise<SessionDetailResponse> {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ upToStep }),
+  });
+  return parseJson<SessionDetailResponse>(res);
+}
+
 export async function fetchSessionDetail(sessionId: string): Promise<SessionDetailResponse> {
   const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
   return parseJson<SessionDetailResponse>(res);
@@ -99,6 +114,7 @@ export async function runSessionTool(
 ): Promise<{
   event: ToolCallEvent;
   verification: VerificationResult | null;
+  casVariables?: Record<string, { expression: string; numericValue: number | null }>;
   session: SessionRecord;
 }> {
   const res = await fetch(
@@ -112,6 +128,7 @@ export async function runSessionTool(
   return parseJson<{
     event: ToolCallEvent;
     verification: VerificationResult | null;
+    casVariables?: Record<string, { expression: string; numericValue: number | null }>;
     session: SessionRecord;
   }>(res);
 }
@@ -138,9 +155,7 @@ export async function fetchReverseEngineerVault(
   if (res.status === 423 || body.locked) {
     return { locked: true, info: body as LockedVaultResponse };
   }
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return { locked: false, dossier: (body as { locked: false; dossier: ReverseEngineerDossier }).dossier };
 }
 
@@ -154,19 +169,54 @@ export async function fetchTrainingCorpus(
   if (res.status === 423 || body.locked) {
     return { locked: true, info: body as LockedVaultResponse };
   }
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return { locked: false, corpus: (body as { locked: false; corpus: TrainingCorpusBundle }).corpus };
+}
+
+export async function fetchCudaStatus(): Promise<CudaEnvironmentStatus> {
+  const res = await fetch('/api/cuda/status');
+  const data = await parseJson<{ status: CudaEnvironmentStatus }>(res);
+  return data.status;
+}
+
+export async function fetchCudaJobs(): Promise<CudaJobStatus[]> {
+  const res = await fetch('/api/cuda/jobs');
+  const data = await parseJson<{ jobs: CudaJobStatus[] }>(res);
+  return data.jobs;
+}
+
+export async function fetchCudaJob(jobId: string): Promise<CudaJobStatus> {
+  const res = await fetch(`/api/cuda/jobs/${encodeURIComponent(jobId)}`);
+  const data = await parseJson<{ job: CudaJobStatus }>(res);
+  return data.job;
+}
+
+export async function startCudaJob(payload: {
+  sessionIds: string[];
+  method: 'sft' | 'dpo' | 'grpo';
+  baseModel: string;
+  steps: number;
+  loraRank: number;
+  lr: number;
+}): Promise<CudaJobStatus> {
+  const res = await fetch('/api/cuda/train', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ job: CudaJobStatus }>(res);
+  return data.job;
 }
 
 export async function streamAgentRun(
   sessionId: string,
   payload: {
-    mode: 'chronos-local' | 'live-llm';
+    mode: 'chronos-local' | 'tree-search' | 'live-llm';
+    providerKind?: LlmProviderKind;
     llmBaseUrl?: string;
     llmApiKey?: string;
     llmModel?: string;
+    maxTurns?: number;
     strictTemporalMode?: boolean;
   },
   onEvent: (event: AgentStreamEvent) => void,

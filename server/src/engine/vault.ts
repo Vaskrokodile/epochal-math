@@ -190,14 +190,49 @@ export class VaultManager {
       });
     }
 
-    // Build DPO / Contrastive Preference Pairs (Breakthrough vs. Historical Dead Ends)
+    // Build DPO pairs from BOTH Historical Dead Ends AND On-Policy Harvested Rejected Branches!
     const preferencePairs: ContrastivePreferencePair[] = dossier.deadEnds.map((de) => ({
       id: `${session.epochId}-dpo-${de.id}`,
+      source: 'historical_dead_end',
       prompt: `Solve ${epoch?.title ?? session.epochId} strictly before ${session.cutoffYear}.`,
       chosen: `<THOUGHT>${dossier.cognitiveLeap}</THOUGHT>\n<ANSWER>${dossier.keyInsightLatex}</ANSWER>`,
       rejected: `<THOUGHT>Attempting ${de.mathematician} (${de.year}): ${de.approach}. This stalls because ${de.whyItStalled}</THOUGHT>`,
       reason: `Prefers ${dossier.solverName} pivot over ${de.mathematician} (${de.year}) dead end.`,
     }));
+
+    const harvestedNegatives = db
+      .listHarvestedRollouts(session.epochId)
+      .filter((r) => r.outcome === 'rejected_branch' || r.outcome === 'failed_attempt')
+      .slice(0, 6);
+
+    for (const neg of harvestedNegatives) {
+      preferencePairs.push({
+        id: `${session.epochId}-dpo-onpolicy-${neg.id.slice(0, 8)}`,
+        source: 'on_policy_branch',
+        prompt: `Solve ${epoch?.title ?? session.epochId} strictly before ${session.cutoffYear}.`,
+        chosen: `<THOUGHT>${dossier.cognitiveLeap}</THOUGHT>\n<ANSWER>${dossier.keyInsightLatex}</ANSWER>`,
+        rejected: neg.traceText,
+        reason: `On-policy negative harvested from pruned branch (${neg.strategy}, reward ${neg.reward}).`,
+      });
+    }
+
+    // Step-Level Process Reward Model (PRM) pairs
+    const prmSteps: TrainingCorpusBundle['prmSteps'] = [
+      ...dossier.derivationSteps.map((s) => ({
+        stepId: `${session.epochId}-prm-pos-${s.stepNumber}`,
+        statePrompt: `Epoch ${epoch?.title ?? session.epochId} (${session.cutoffYear}) · Step ${s.stepNumber}`,
+        candidateStep: `${s.title}: ${s.intuition} (${s.mathLatex})`,
+        label: 1 as const,
+        rationale: s.formalCheck,
+      })),
+      ...dossier.deadEnds.map((de) => ({
+        stepId: `${session.epochId}-prm-neg-${de.id}`,
+        statePrompt: `Epoch ${epoch?.title ?? session.epochId} (${session.cutoffYear}) · Candidate Branch`,
+        candidateStep: `${de.approach}`,
+        label: 0 as const,
+        rationale: de.whyItStalled,
+      })),
+    ];
 
     const jsonlLines = sequences.map((seq) =>
       JSON.stringify({
@@ -222,9 +257,18 @@ export class VaultManager {
         prompt: pair.prompt,
         chosen: pair.chosen,
         rejected: pair.rejected,
-        metadata: { epochId: session.epochId, reason: pair.reason },
+        metadata: { epochId: session.epochId, source: pair.source, reason: pair.reason },
       }),
     );
+
+    const grpoPrompts = [
+      {
+        epochId: session.epochId,
+        cutoffYear: session.cutoffYear,
+        prompt: `You are operating strictly on or before ${session.cutoffYear}. ${epoch?.problemStatement ?? ''} Equation: ${epoch?.equationLatex ?? ''}`,
+        verifierHint: epoch?.verifierHint ?? '',
+      },
+    ];
 
     const totalTokensEstimate = sequences.reduce(
       (sum, seq) => sum + Math.ceil(seq.fullText.length / 3.8),
@@ -235,11 +279,14 @@ export class VaultManager {
       ok: true,
       corpus: {
         epochId: session.epochId,
-        title: `${epoch?.title ?? session.epochId} — SFT & DPO Training Corpus`,
+        title: `${epoch?.title ?? session.epochId} — SFT, DPO, PRM & GRPO Corpus`,
+        cutoffYear: session.cutoffYear,
         sequences,
         preferencePairs,
+        prmSteps,
         jsonlLines,
         dpoJsonlLines,
+        grpoPrompts,
         totalTokensEstimate,
       },
     };

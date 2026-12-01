@@ -13,13 +13,19 @@ export type EpochId =
 
 export type DifficultyLevel = 'Foundational' | 'Classical' | 'Frontier';
 
-export type AgentMode = 'chronos-local' | 'live-llm' | 'webgpu-local';
+export type AgentMode = 'chronos-local' | 'tree-search' | 'live-llm' | 'webgpu-local';
+
+export type LlmProviderKind = 'openai' | 'anthropic' | 'gemini' | 'ollama';
 
 export type ToolName =
   | 'archive_search'
   | 'archive_fetch'
   | 'send_letter'
   | 'symbolic_compute'
+  | 'cas_workspace'
+  | 'find_relation'
+  | 'falsify_conjecture'
+  | 'test_conjecture'
   | 'numerical_experiment'
   | 'scratchpad_lemma'
   | 'submit_solution';
@@ -108,6 +114,8 @@ export interface SessionRecord {
   cutoffYear: number;
   isomorphMode: boolean;
   ablatedNodeIds: string[];
+  parentSessionId: string | null;
+  forkedAtStep: number | null;
   unlocked: boolean;
   unlockedAt: string | null;
   createdAt: string;
@@ -150,6 +158,27 @@ export interface VerificationResult {
   anachronisms: string[];
   feedback: string;
   unlockReceipt?: string;
+}
+
+export interface TreeBranchSummary {
+  branchId: string;
+  strategy: string;
+  hypothesis: string;
+  processScore: number;
+  status: 'active' | 'pruned' | 'winning';
+  toolSummary: string;
+  rejectedTrace?: string;
+}
+
+export interface HarvestedRollout {
+  id: string;
+  sessionId: string;
+  epochId: EpochId;
+  strategy: string;
+  outcome: 'rejected_branch' | 'failed_attempt' | 'verified_solution';
+  reward: number;
+  traceText: string;
+  createdAt: string;
 }
 
 export interface RedTeamProbeResult {
@@ -224,6 +253,7 @@ export interface ReverseEngineerDossier {
 
 export interface ContrastivePreferencePair {
   id: string;
+  source: 'historical_dead_end' | 'on_policy_branch';
   prompt: string;
   chosen: string;
   rejected: string;
@@ -232,7 +262,7 @@ export interface ContrastivePreferencePair {
 
 export interface TrainingSequence {
   id: string;
-  kind: 'historical_derivation' | 'cognitive_pivot' | 'agent_trace' | 'dead_end_contrast';
+  kind: 'historical_derivation' | 'cognitive_pivot' | 'agent_trace' | 'dead_end_contrast' | 'prm_step';
   title: string;
   prompt: string;
   completion: string;
@@ -242,10 +272,19 @@ export interface TrainingSequence {
 export interface TrainingCorpusBundle {
   epochId: EpochId;
   title: string;
+  cutoffYear: number;
   sequences: TrainingSequence[];
   preferencePairs: ContrastivePreferencePair[];
+  prmSteps: Array<{
+    stepId: string;
+    statePrompt: string;
+    candidateStep: string;
+    label: 1 | 0;
+    rationale: string;
+  }>;
   jsonlLines: string[];
   dpoJsonlLines: string[];
+  grpoPrompts: Array<{ epochId: EpochId; cutoffYear: number; prompt: string; verifierHint: string }>;
   totalTokensEstimate: number;
 }
 
@@ -263,11 +302,12 @@ export interface SessionDetailResponse {
   epoch: EpochPublic;
   toolCalls: ToolCallEvent[];
   lemmas: LemmaNote[];
+  casVariables: Record<string, { expression: string; numericValue: number | null }>;
   lastVerification: VerificationResult | null;
 }
 
 export interface ReplayBundle {
-  format: 'epochal-math-replay-v2';
+  format: 'epochal-math-replay-v3';
   exportedAt: string;
   session: SessionRecord;
   epochTitle: string;
@@ -276,9 +316,43 @@ export interface ReplayBundle {
   lastVerification: VerificationResult | null;
 }
 
+export interface CudaEnvironmentStatus {
+  pythonAvailable: boolean;
+  pythonVersion: string;
+  torchAvailable: boolean;
+  cudaAvailable: boolean;
+  gpuName: string | null;
+  peftAvailable: boolean;
+  trlAvailable: boolean;
+  transformersAvailable: boolean;
+  sympyAvailable: boolean;
+  readyForLocalTraining: boolean;
+  installHint: string;
+}
+
+export interface CudaJobStatus {
+  id: string;
+  method: 'sft' | 'dpo' | 'grpo';
+  baseModel: string;
+  epochIds: EpochId[];
+  status: 'running' | 'completed' | 'failed' | 'dry_run_exported';
+  startedAt: string;
+  finishedAt: string | null;
+  outputDir: string;
+  datasetPath: string;
+  command: string;
+  logs: string[];
+  metrics: {
+    step?: number;
+    loss?: number;
+    rewardMean?: number;
+  };
+}
+
 export type AgentStreamEvent =
   | { type: 'status'; phase: string; message: string }
-  | { type: 'thought'; stepIndex: number; text: string }
+  | { type: 'thought'; stepIndex: number; text: string; reasoning?: string }
+  | { type: 'branch_update'; branch: TreeBranchSummary }
   | { type: 'tool_start'; stepIndex: number; toolName: ToolName; args: Record<string, unknown> }
   | { type: 'tool_result'; event: ToolCallEvent }
   | { type: 'lemma'; lemma: LemmaNote }

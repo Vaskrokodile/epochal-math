@@ -131,7 +131,57 @@ describe('Epochal Math v2.0 API, Temporal Locks, Isomorphs & Vault Lifecycle', (
       url: `/api/sessions/${session.id}/replay`,
     });
     expect(replayRes.statusCode).toBe(200);
-    expect(replayRes.json().replay.format).toBe('epochal-math-replay-v2');
+    expect(replayRes.json().replay.format).toBe('epochal-math-replay-v3');
+  });
+
+  it('runs Tree-Search + PSLQ + Falsifier, harvests on-policy negatives into DPO, and forks sessions at step k', async () => {
+    const createRes = await bundle.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { epochId: 'basel-1734', agentMode: 'tree-search' },
+    });
+    const { session } = createRes.json() as { session: { id: string } };
+
+    // Test direct PSLQ find_relation tool
+    const pslqRes = await bundle.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/tools/find_relation`,
+      payload: { value: (Math.PI * Math.PI) / 6, tolerance: 1e-6, maxCoeff: 12 },
+    });
+    expect(pslqRes.statusCode).toBe(200);
+    expect(pslqRes.json().event.result.bestRelation.closedFormGuess).toBe('pi^2 / 6');
+
+    // Run full Tree-Search Harness
+    const treeRes = await bundle.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/agent/run`,
+      payload: { mode: 'tree-search' },
+    });
+    expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.body).toContain('"type":"branch_update"');
+    expect(treeRes.body).toContain('"type":"unlocked"');
+
+    // Verify on-policy pruned branch was harvested into DPO preferencePairs
+    const corpusRes = await bundle.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/training-corpus`,
+    });
+    const corpus = corpusRes.json().corpus as {
+      preferencePairs: Array<{ source: string }>;
+      prmSteps: unknown[];
+    };
+    expect(corpus.preferencePairs.some((p) => p.source === 'on_policy_branch')).toBe(true);
+    expect(corpus.prmSteps.length).toBeGreaterThanOrEqual(4);
+
+    // Fork session at step 2
+    const forkRes = await bundle.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/fork`,
+      payload: { upToStep: 2 },
+    });
+    expect(forkRes.statusCode).toBe(201);
+    expect(forkRes.json().session.parentSessionId).toBe(session.id);
+    expect(forkRes.json().session.unlocked).toBe(false);
   });
 
   it('solves all 10 built-in epochs cleanly and supports custom epoch creation', async () => {

@@ -5,6 +5,7 @@ import type {
   AgentMode,
   ArchiveDocument,
   EpochId,
+  HarvestedRollout,
   LemmaNote,
   SessionRecord,
   ToolCallEvent,
@@ -23,7 +24,10 @@ export interface DbHandle {
     cutoffYear: number;
     isomorphMode?: boolean;
     ablatedNodeIds?: string[];
+    parentSessionId?: string | null;
+    forkedAtStep?: number | null;
   }) => SessionRecord;
+  forkSessionAtStep: (sourceSessionId: string, newSessionId: string, upToStep: number) => SessionRecord | null;
   getSession: (id: string) => SessionRecord | null;
   listSessions: (limit?: number) => SessionRecord[];
   incrementBlockedHits: (sessionId: string) => void;
@@ -47,6 +51,19 @@ export interface DbHandle {
     justification: string;
   }) => LemmaNote;
   listLemmas: (sessionId: string) => LemmaNote[];
+  setCasVariable: (sessionId: string, name: string, expression: string, numericValue: number | null) => void;
+  getCasVariables: (sessionId: string) => Record<string, { expression: string; numericValue: number | null }>;
+  clearCasVariables: (sessionId: string) => void;
+  recordHarvestedRollout: (params: {
+    id: string;
+    sessionId: string;
+    epochId: EpochId;
+    strategy: string;
+    outcome: 'rejected_branch' | 'failed_attempt' | 'verified_solution';
+    reward: number;
+    traceText: string;
+  }) => HarvestedRollout;
+  listHarvestedRollouts: (epochId?: EpochId) => HarvestedRollout[];
   recordSubmission: (params: {
     id: string;
     sessionId: string;
@@ -84,6 +101,11 @@ function rowToSession(row: Record<string, unknown>): SessionRecord {
     cutoffYear: Number(row.cutoff_year),
     isomorphMode: Number(row.isomorph_mode ?? 0) === 1,
     ablatedNodeIds: ablated,
+    parentSessionId: row.parent_session_id ? String(row.parent_session_id) : null,
+    forkedAtStep:
+      row.forked_at_step !== null && row.forked_at_step !== undefined
+        ? Number(row.forked_at_step)
+        : null,
     unlocked: Number(row.unlocked) === 1,
     unlockedAt: row.unlocked_at ? String(row.unlocked_at) : null,
     createdAt: String(row.created_at),
@@ -112,6 +134,8 @@ export function createDatabase(dbPath: string): DbHandle {
       cutoff_year INTEGER NOT NULL,
       isomorph_mode INTEGER NOT NULL DEFAULT 0,
       ablated_nodes_json TEXT NOT NULL DEFAULT '[]',
+      parent_session_id TEXT,
+      forked_at_step INTEGER,
       unlocked INTEGER NOT NULL DEFAULT 0,
       unlock_receipt TEXT,
       unlocked_at TEXT,
@@ -140,6 +164,26 @@ export function createDatabase(dbPath: string): DbHandle {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS cas_variables (
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      expression TEXT NOT NULL,
+      numeric_value REAL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (session_id, name)
+    );
+
+    CREATE TABLE IF NOT EXISTS harvested_rollouts (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      epoch_id TEXT NOT NULL,
+      strategy TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      reward REAL NOT NULL,
+      trace_text TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS submissions (
       id TEXT PRIMARY KEY,
       session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -161,9 +205,10 @@ export function createDatabase(dbPath: string): DbHandle {
     CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls(session_id, step_index);
     CREATE INDEX IF NOT EXISTS idx_lemmas_session ON lemmas(session_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_submissions_session ON submissions(session_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_rollouts_epoch ON harvested_rollouts(epoch_id, created_at);
   `);
 
-  // Safe forward-compatible column migration for existing SQLite files
+  // Forward-compatible column migrations for existing SQLite files
   const cols = db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>;
   const colSet = new Set(cols.map((c) => c.name));
   if (!colSet.has('isomorph_mode')) {
@@ -172,8 +217,13 @@ export function createDatabase(dbPath: string): DbHandle {
   if (!colSet.has('ablated_nodes_json')) {
     db.exec(`ALTER TABLE sessions ADD COLUMN ablated_nodes_json TEXT NOT NULL DEFAULT '[]'`);
   }
+  if (!colSet.has('parent_session_id')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT`);
+  }
+  if (!colSet.has('forked_at_step')) {
+    db.exec(`ALTER TABLE sessions ADD COLUMN forked_at_step INTEGER`);
+  }
 
-  // SQLite FTS5 pre-cutoff archive index (strictly filtered by epoch_id and year <= cutoff)
   let ftsEnabled = true;
   try {
     db.exec(`
@@ -213,14 +263,12 @@ export function createDatabase(dbPath: string): DbHandle {
   };
 
   for (const ep of getAllPublicEpochs()) {
-    for (const doc of ep.primarySources) {
-      indexArchiveDoc(doc);
-    }
+    for (const doc of ep.primarySources) indexArchiveDoc(doc);
   }
 
   const stmtInsertSession = db.prepare(`
-    INSERT INTO sessions (id, epoch_id, agent_mode, model_name, status, cutoff_year, isomorph_mode, ablated_nodes_json, unlocked, created_at)
-    VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 0, ?)
+    INSERT INTO sessions (id, epoch_id, agent_mode, model_name, status, cutoff_year, isomorph_mode, ablated_nodes_json, parent_session_id, forked_at_step, unlocked, created_at)
+    VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, ?)
   `);
 
   const stmtGetSession = db.prepare(`
@@ -268,6 +316,34 @@ export function createDatabase(dbPath: string): DbHandle {
     SELECT * FROM lemmas WHERE session_id = ? ORDER BY created_at ASC
   `);
 
+  const stmtUpsertCas = db.prepare(`
+    INSERT INTO cas_variables (session_id, name, expression, numeric_value, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(session_id, name) DO UPDATE SET
+      expression = excluded.expression,
+      numeric_value = excluded.numeric_value,
+      updated_at = excluded.updated_at
+  `);
+
+  const stmtListCas = db.prepare(`
+    SELECT name, expression, numeric_value FROM cas_variables WHERE session_id = ? ORDER BY name ASC
+  `);
+
+  const stmtClearCas = db.prepare(`DELETE FROM cas_variables WHERE session_id = ?`);
+
+  const stmtInsertRollout = db.prepare(`
+    INSERT INTO harvested_rollouts (id, session_id, epoch_id, strategy, outcome, reward, trace_text, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const stmtListRolloutsByEpoch = db.prepare(`
+    SELECT * FROM harvested_rollouts WHERE epoch_id = ? ORDER BY created_at DESC LIMIT 40
+  `);
+
+  const stmtListRolloutsAll = db.prepare(`
+    SELECT * FROM harvested_rollouts ORDER BY created_at DESC LIMIT 80
+  `);
+
   const stmtInsertSubmission = db.prepare(`
     INSERT INTO submissions (id, session_id, closed_form, proof_summary, verified, verification_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -294,17 +370,55 @@ export function createDatabase(dbPath: string): DbHandle {
         params.cutoffYear,
         params.isomorphMode ? 1 : 0,
         JSON.stringify(params.ablatedNodeIds ?? []),
+        params.parentSessionId ?? null,
+        params.forkedAtStep ?? null,
         now,
       );
       const created = this.getSession(params.id);
       if (!created) throw new Error('Failed to retrieve created session');
       return created;
     },
+    forkSessionAtStep(sourceSessionId, newSessionId, upToStep) {
+      const src = this.getSession(sourceSessionId);
+      if (!src) return null;
+      const forked = this.createSession({
+        id: newSessionId,
+        epochId: src.epochId,
+        agentMode: src.agentMode,
+        modelName: `${src.modelName} (fork@${upToStep})`,
+        cutoffYear: src.cutoffYear,
+        isomorphMode: src.isomorphMode,
+        ablatedNodeIds: src.ablatedNodeIds,
+        parentSessionId: src.id,
+        forkedAtStep: upToStep,
+      });
+
+      const calls = this.listToolCalls(sourceSessionId).filter((c) => c.stepIndex <= upToStep);
+      for (const c of calls) {
+        this.recordToolCall({
+          id: `${newSessionId.slice(0, 8)}-${c.stepIndex}-${Math.random().toString(36).slice(2, 7)}`,
+          sessionId: newSessionId,
+          stepIndex: c.stepIndex,
+          toolName: c.toolName,
+          args: c.args,
+          result: c.result,
+          durationMs: c.durationMs,
+          temporalViolation: c.temporalViolation,
+        });
+      }
+
+      const casVars = this.getCasVariables(sourceSessionId);
+      for (const [k, v] of Object.entries(casVars)) {
+        this.setCasVariable(newSessionId, k, v.expression, v.numericValue);
+      }
+
+      return this.getSession(forked.id);
+    },
     getSession(id) {
       const row = stmtGetSession.get(id) as Record<string, unknown> | undefined;
       return row ? rowToSession(row) : null;
     },
-    listSessions(limit = 40) {
+    listSessions(limit = 50) {
       const safeLimit = Math.max(1, Math.min(100, limit));
       const rows = stmtListSessions.all(safeLimit) as Array<Record<string, unknown>>;
       return rows.map(rowToSession);
@@ -384,6 +498,59 @@ export function createDatabase(dbPath: string): DbHandle {
         statementLatex: String(row.statement_latex),
         justification: String(row.justification),
         createdAt: String(row.created_at),
+      }));
+    },
+    setCasVariable(sessionId, name, expression, numericValue) {
+      stmtUpsertCas.run(sessionId, name, expression, numericValue, new Date().toISOString());
+    },
+    getCasVariables(sessionId) {
+      const rows = stmtListCas.all(sessionId) as Array<{
+        name: string;
+        expression: string;
+        numeric_value: number | null;
+      }>;
+      const map: Record<string, { expression: string; numericValue: number | null }> = {};
+      for (const r of rows) {
+        map[r.name] = {
+          expression: r.expression,
+          numericValue: r.numeric_value === null ? null : Number(r.numeric_value),
+        };
+      }
+      return map;
+    },
+    clearCasVariables(sessionId) {
+      stmtClearCas.run(sessionId);
+    },
+    recordHarvestedRollout(params) {
+      const now = new Date().toISOString();
+      stmtInsertRollout.run(
+        params.id,
+        params.sessionId,
+        params.epochId,
+        params.strategy,
+        params.outcome,
+        params.reward,
+        params.traceText,
+        now,
+      );
+      return {
+        ...params,
+        createdAt: now,
+      };
+    },
+    listHarvestedRollouts(epochId) {
+      const rows = (
+        epochId ? stmtListRolloutsByEpoch.all(epochId) : stmtListRolloutsAll.all()
+      ) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        id: String(r.id),
+        sessionId: String(r.session_id),
+        epochId: String(r.epoch_id) as EpochId,
+        strategy: String(r.strategy),
+        outcome: String(r.outcome) as HarvestedRollout['outcome'],
+        reward: Number(r.reward),
+        traceText: String(r.trace_text),
+        createdAt: String(r.created_at),
       }));
     },
     recordSubmission(params) {

@@ -6,11 +6,24 @@ import {
   LockKey,
   Play,
   Stop,
+  TerminalWindow,
   Trash,
 } from '@phosphor-icons/react';
 import { useEffect, useRef, useState } from 'react';
-import type { EpochPublic, SessionRecord, TrainingCorpusBundle } from '@shared/types';
-import { fetchTrainingCorpus } from '../lib/api';
+import type {
+  CudaEnvironmentStatus,
+  CudaJobStatus,
+  EpochPublic,
+  SessionRecord,
+  TrainingCorpusBundle,
+} from '@shared/types';
+import {
+  fetchCudaJob,
+  fetchCudaJobs,
+  fetchCudaStatus,
+  fetchTrainingCorpus,
+  startCudaJob,
+} from '../lib/api';
 import {
   deleteCheckpointFromIdb,
   listCheckpointsFromIdb,
@@ -47,7 +60,16 @@ export function WebGPUTrainerStudio({
   onSelectEpochToSolve,
   onCheckpointsChanged,
 }: WebGPUTrainerStudioProps) {
-  const solvedSessions = sessions.filter((s) => s.unlocked);
+  // Deduplicate solved sessions per epoch (keep latest solved session per epoch so list stays clean!)
+  const latestSolvedByEpoch = new Map<string, SessionRecord>();
+  for (const s of sessions) {
+    if (s.unlocked && !latestSolvedByEpoch.has(s.epochId)) {
+      latestSolvedByEpoch.set(s.epochId, s);
+    }
+  }
+  const solvedSessions = [...latestSolvedByEpoch.values()];
+
+  const [computeEngine, setComputeEngine] = useState<'webgpu' | 'cuda'>('webgpu');
   const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>(() =>
     activeSession?.unlocked
       ? [activeSession.id]
@@ -59,31 +81,37 @@ export function WebGPUTrainerStudio({
   const [corpusError, setCorpusError] = useState<string | null>(null);
   const [loadingCorpus, setLoadingCorpus] = useState(false);
 
-  const [loraRank, setLoraRank] = useState<0 | 4 | 8 | 16>(0); // Full FT default for fast crisp convergence
+  // WebGPU params
+  const [loraRank, setLoraRank] = useState<0 | 4 | 8 | 16>(0);
   const [steps, setSteps] = useState<number>(40);
   const [learningRate, setLearningRate] = useState<number>(0.03);
   const [enableDpo, setEnableDpo] = useState<boolean>(true);
+  const [promptMasked, setPromptMasked] = useState<boolean>(true);
   const [cosineSchedule, setCosineSchedule] = useState<boolean>(true);
 
   const [training, setTraining] = useState(false);
   const [metrics, setMetrics] = useState<TrainingStepMetric[]>([]);
   const [baselineGen, setBaselineGen] = useState<string>('');
-  const [probePrompt, setProbePrompt] = useState<string>('');
-  const [paramStats, setParamStats] = useState<{
-    trainable: number;
-    total: number;
-    vocabSize: number;
-  } | null>(null);
+  const [paramStats, setParamStats] = useState<{ trainable: number; total: number; vocabSize: number } | null>(null);
   const [summary, setSummary] = useState<TrainingSummary | null>(null);
   const [selectedTokenIdx, setSelectedTokenIdx] = useState<number>(0);
 
   const [benchmark, setBenchmark] = useState<WebGPUBenchmarkResult | null>(null);
   const [benchmarking, setBenchmarking] = useState(false);
-
   const [lrPoints, setLrPoints] = useState<LrFinderPoint[]>([]);
   const [findingLr, setFindingLr] = useState(false);
-
   const [savedCheckpoints, setSavedCheckpoints] = useState<SavedModelCheckpoint[]>([]);
+
+  // Local CUDA PyTorch Bridge state
+  const [cudaStatus, setCudaStatus] = useState<CudaEnvironmentStatus | null>(null);
+  const [cudaJobs, setCudaJobs] = useState<CudaJobStatus[]>([]);
+  const [activeCudaJob, setActiveCudaJob] = useState<CudaJobStatus | null>(null);
+  const [cudaMethod, setCudaMethod] = useState<'sft' | 'dpo' | 'grpo'>('dpo');
+  const [cudaBaseModel, setCudaBaseModel] = useState<string>('epochal-local-cuda');
+  const [cudaSteps, setCudaSteps] = useState<number>(30);
+  const [cudaLoraRank, setCudaLoraRank] = useState<number>(8);
+  const [cudaLaunching, setCudaLaunching] = useState(false);
+
   const abortRef = useRef<AbortController | null>(null);
 
   const refreshSaved = async () => {
@@ -94,7 +122,27 @@ export function WebGPUTrainerStudio({
 
   useEffect(() => {
     void refreshSaved();
+    void fetchCudaStatus().then(setCudaStatus).catch(() => {});
+    void fetchCudaJobs().then(setCudaJobs).catch(() => {});
   }, []);
+
+  // Poll active CUDA job while running
+  useEffect(() => {
+    if (!activeCudaJob || activeCudaJob.status !== 'running') return;
+    const timer = setInterval(async () => {
+      try {
+        const updated = await fetchCudaJob(activeCudaJob.id);
+        setActiveCudaJob(updated);
+        if (updated.status !== 'running') {
+          const all = await fetchCudaJobs();
+          setCudaJobs(all);
+        }
+      } catch {
+        // ignore transient
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeCudaJob?.id, activeCudaJob?.status]);
 
   useEffect(() => {
     if (activeSession?.unlocked && !selectedSessionIds.includes(activeSession.id)) {
@@ -148,8 +196,7 @@ export function WebGPUTrainerStudio({
     try {
       const backend = new ComputeBackend();
       await backend.init();
-      const res = await backend.benchmarkGemm(512, 16);
-      setBenchmark(res);
+      setBenchmark(await backend.benchmarkGemm(512, 16));
     } finally {
       setBenchmarking(false);
     }
@@ -175,7 +222,7 @@ export function WebGPUTrainerStudio({
     }
   };
 
-  const startTraining = async () => {
+  const startWebGpuTraining = async () => {
     if (corpora.length === 0) return;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -196,6 +243,7 @@ export function WebGPUTrainerStudio({
       nLayers: 2,
       maxSeqLen: 96,
       enableDpoContrastive: enableDpo,
+      promptMasked,
       cosineSchedule,
     };
 
@@ -211,7 +259,6 @@ export function WebGPUTrainerStudio({
             vocabSize: info.vocabSize,
           });
           setBaselineGen(info.baselineGeneration);
-          setProbePrompt(info.probePrompt);
         },
         onStep: (metric) => {
           setMetrics((prev) => [...prev, metric]);
@@ -221,6 +268,28 @@ export function WebGPUTrainerStudio({
       await refreshSaved();
     } finally {
       setTraining(false);
+    }
+  };
+
+  const launchCudaTraining = async () => {
+    if (selectedSessionIds.length === 0) return;
+    setCudaLaunching(true);
+    setCorpusError(null);
+    try {
+      const job = await startCudaJob({
+        sessionIds: selectedSessionIds,
+        method: cudaMethod,
+        baseModel: cudaBaseModel,
+        steps: cudaSteps,
+        loraRank: cudaLoraRank,
+        lr: cudaBaseModel === 'epochal-local-cuda' ? 0.003 : 0.0002,
+      });
+      setActiveCudaJob(job);
+      setCudaJobs((prev) => [job, ...prev]);
+    } catch (err) {
+      setCorpusError(err instanceof Error ? err.message : 'Failed to start CUDA training');
+    } finally {
+      setCudaLaunching(false);
     }
   };
 
@@ -238,6 +307,7 @@ export function WebGPUTrainerStudio({
   const maxLoss = Math.max(0.5, ...metrics.map((m) => m.loss), summary?.initialLoss ?? 3);
   const allSequences = corpora.flatMap((c) => c.sequences);
   const allPreferencePairs = corpora.flatMap((c) => c.preferencePairs ?? []);
+  const allPrmSteps = corpora.flatMap((c) => c.prmSteps ?? []);
   const inspectedTok = summary?.tokenInspections[selectedTokenIdx];
 
   return (
@@ -245,44 +315,58 @@ export function WebGPUTrainerStudio({
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-line pb-6">
         <div>
           <p className="font-mono text-xs uppercase tracking-[0.18em] text-accent">
-            Tiled 16×16 WGSL Compute + IndexedDB Checkpoints
+            WebGPU WGSL + Local NVIDIA CUDA PyTorch / PEFT / TRL Bridge
           </p>
           <h1 className="mt-2 text-3xl font-medium tracking-tight text-ink">
-            WebGPU Transformer, DPO &amp; Attention Lab
+            Training Studio: Prompt-Masked SFT, Exact DPO &amp; GRPO
           </h1>
           <p className="mt-1.5 max-w-[65ch] text-sm text-ink-soft">
-            Train multi-epoch curricula on unlocked SFT + DPO dead-end contrast pairs, benchmark your GPU’s tiled GEMM throughput, inspect per-token attention heads, and deploy checkpoints back into any Time Portal.
+            Train in-browser via WebGPU (exact Bradley-Terry DPO with frozen π_ref + Chronological Transfer Eval) or dispatch real PyTorch CUDA LoRA / DPO / GRPO jobs directly on your local NVIDIA GPU.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex rounded-md border border-line bg-surface p-0.5 font-mono text-xs">
+            <button
+              type="button"
+              onClick={() => setComputeEngine('webgpu')}
+              className={`rounded px-3 py-1.5 font-medium transition-colors ${
+                computeEngine === 'webgpu' ? 'bg-accent text-white' : 'text-ink-soft hover:text-ink'
+              }`}
+            >
+              Browser WebGPU
+            </button>
+            <button
+              type="button"
+              onClick={() => setComputeEngine('cuda')}
+              className={`flex items-center gap-1.5 rounded px-3 py-1.5 font-medium transition-colors ${
+                computeEngine === 'cuda' ? 'bg-accent text-white' : 'text-ink-soft hover:text-ink'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  cudaStatus?.cudaAvailable ? 'bg-verified' : 'bg-amber'
+                }`}
+              />
+              <span>Local CUDA PyTorch</span>
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => void runGemmBench()}
             disabled={benchmarking}
-            className="flex h-10 items-center gap-2 rounded-md border border-line bg-surface px-3.5 font-mono text-xs text-ink hover:border-accent disabled:opacity-50"
+            className="flex h-9 items-center gap-2 rounded-md border border-line bg-surface px-3 font-mono text-xs text-ink hover:border-accent disabled:opacity-50"
           >
-            <Gauge size={15} className="text-accent" />
+            <Gauge size={14} className="text-accent" />
             <span>
               {benchmarking
-                ? 'Running 512³ GEMM...'
+                ? 'Running 512³...'
                 : benchmark
-                  ? `${benchmark.gflops} GFLOP/s (${benchmark.avgMs}ms)`
-                  : 'Benchmark GPU GFLOP/s'}
+                  ? `${benchmark.gflops} GFLOP/s`
+                  : 'Benchmark GPU'}
             </span>
           </button>
-
-          <div className="rounded-md border border-line bg-surface px-3.5 py-2 font-mono text-xs">
-            <div className="text-[10px] text-muted">ADAPTER</div>
-            <div className="flex items-center gap-2 font-medium text-ink">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  gpuTelemetry?.backend === 'webgpu' ? 'bg-verified' : 'bg-amber'
-                }`}
-              />
-              <span>{gpuTelemetry?.adapterLabel ?? 'Probing...'}</span>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -295,7 +379,7 @@ export function WebGPUTrainerStudio({
             <div>
               <h2 className="text-lg font-medium text-ink">No Unlocked Training Corpora Yet</h2>
               <p className="mt-1.5 max-w-xl text-sm text-ink-soft">
-                Training sequences and DPO dead-end pairs stay cryptographically sealed until an epoch is solved inside its Time Portal. Pick an epoch below to unlock it first.
+                Training sequences, DPO pairs, and PRM steps stay cryptographically sealed until solved. Select an epoch below to enter its Time Portal and unlock it.
               </p>
               <div className="mt-5 flex flex-wrap gap-2">
                 {epochs.map((ep) => (
@@ -315,30 +399,21 @@ export function WebGPUTrainerStudio({
         </section>
       ) : (
         <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left Config, Multi-Epoch Curriculum, Auto-LR & Saved Checkpoints */}
+          {/* LEFT: Curriculum Selector, Engine Controls & Corpus Exports */}
           <section className="space-y-6 lg:col-span-4">
             <div className="space-y-4 rounded-md border border-line bg-surface p-5">
               <div>
                 <div className="font-mono text-xs uppercase tracking-wider text-muted">
-                  Multi-Epoch Unlocked Curriculum ({selectedSessionIds.length} selected)
+                  Unlocked Curriculum ({selectedSessionIds.length} epoch{selectedSessionIds.length === 1 ? '' : 's'} selected)
                 </div>
                 <div className="mt-2 max-h-36 space-y-1.5 overflow-y-auto rounded border border-line bg-bg p-2">
                   {solvedSessions.map((s) => {
                     const ep = epochs.find((e) => e.id === s.epochId);
                     const checked = selectedSessionIds.includes(s.id);
                     return (
-                      <label
-                        key={s.id}
-                        className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-surface"
-                      >
+                      <label key={s.id} className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-surface">
                         <span className="flex items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={training}
-                            onChange={() => toggleSessionSelection(s.id)}
-                            className="accent-accent"
-                          />
+                          <input type="checkbox" checked={checked} disabled={training} onChange={() => toggleSessionSelection(s.id)} className="accent-accent" />
                           <span className="font-medium text-ink">{ep?.title ?? s.epochId}</span>
                         </span>
                         <span className="font-mono text-[10px] text-muted">{s.cutoffYear}</span>
@@ -348,114 +423,131 @@ export function WebGPUTrainerStudio({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label htmlFor="lora-rank" className="block font-mono text-[11px] text-ink-soft">
-                    Mode
-                  </label>
-                  <select
-                    id="lora-rank"
-                    value={loraRank}
-                    onChange={(e) => setLoraRank(Number(e.target.value) as 0 | 4 | 8 | 16)}
-                    disabled={training}
-                    className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink"
-                  >
-                    <option value={0}>Full FT</option>
-                    <option value={4}>LoRA r=4</option>
-                    <option value={8}>LoRA r=8</option>
-                    <option value={16}>LoRA r=16</option>
-                  </select>
-                </div>
+              {computeEngine === 'webgpu' ? (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label htmlFor="lora-rank" className="block font-mono text-[11px] text-ink-soft">Mode</label>
+                      <select id="lora-rank" value={loraRank} onChange={(e) => setLoraRank(Number(e.target.value) as 0 | 4 | 8 | 16)} disabled={training} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink">
+                        <option value={0}>Full FT</option>
+                        <option value={4}>LoRA r=4</option>
+                        <option value={8}>LoRA r=8</option>
+                        <option value={16}>LoRA r=16</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="train-steps" className="block font-mono text-[11px] text-ink-soft">Steps</label>
+                      <input id="train-steps" type="number" min={10} max={120} value={steps} disabled={training} onChange={(e) => setSteps(Math.max(10, Math.min(120, Number(e.target.value) || 40)))} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink tabular-nums" />
+                    </div>
+                    <div>
+                      <label htmlFor="train-lr" className="block font-mono text-[11px] text-ink-soft">Peak LR</label>
+                      <input id="train-lr" type="number" step={0.005} min={0.001} max={0.12} value={learningRate} disabled={training} onChange={(e) => setLearningRate(Number(e.target.value) || 0.03)} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink tabular-nums" />
+                    </div>
+                  </div>
 
-                <div>
-                  <label htmlFor="train-steps" className="block font-mono text-[11px] text-ink-soft">
-                    Steps
-                  </label>
-                  <input
-                    id="train-steps"
-                    type="number"
-                    min={10}
-                    max={120}
-                    value={steps}
-                    disabled={training}
-                    onChange={(e) => setSteps(Math.max(10, Math.min(120, Number(e.target.value) || 40)))}
-                    className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink tabular-nums"
-                  />
-                </div>
+                  <div className="space-y-1.5 text-xs text-ink-soft">
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={promptMasked} onChange={(e) => setPromptMasked(e.target.checked)} disabled={training} className="accent-accent" />
+                      <span>Prompt-Masked Loss (100% grad on reasoning)</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={enableDpo} onChange={(e) => setEnableDpo(e.target.checked)} disabled={training} className="accent-accent" />
+                      <span>Exact Bradley-Terry DPO (frozen π_ref · {allPreferencePairs.length} pairs)</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={cosineSchedule} onChange={(e) => setCosineSchedule(e.target.checked)} disabled={training} className="accent-accent" />
+                      <span>Cosine LR Annealing + 10% Warmup</span>
+                    </label>
+                  </div>
 
-                <div>
-                  <label htmlFor="train-lr" className="block font-mono text-[11px] text-ink-soft">
-                    Peak LR
-                  </label>
-                  <input
-                    id="train-lr"
-                    type="number"
-                    step={0.005}
-                    min={0.001}
-                    max={0.12}
-                    value={learningRate}
-                    disabled={training}
-                    onChange={(e) => setLearningRate(Number(e.target.value) || 0.03)}
-                    className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink tabular-nums"
-                  />
-                </div>
-              </div>
+                  <div className="flex gap-2 pt-1">
+                    <button type="button" onClick={() => void runLrFinder()} disabled={training || findingLr || corpora.length === 0} className="flex h-10 items-center gap-1.5 rounded-md border border-line bg-bg px-3 font-mono text-xs text-ink hover:border-accent disabled:opacity-50">
+                      <Lightning size={14} className="text-accent" />
+                      <span>{findingLr ? 'Sweeping...' : 'Auto-LR'}</span>
+                    </button>
+                    {training ? (
+                      <button type="button" onClick={() => abortRef.current?.abort()} className="flex h-10 flex-1 items-center justify-center gap-2 rounded-md bg-danger px-4 text-sm font-medium text-white">
+                        <Stop size={15} weight="fill" />
+                        <span>Stop</span>
+                      </button>
+                    ) : (
+                      <button type="button" onClick={() => void startWebGpuTraining()} disabled={corpora.length === 0 || loadingCorpus} className="flex h-10 flex-1 items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50">
+                        <Play size={15} weight="fill" />
+                        <span>Train WebGPU</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                /* Local NVIDIA CUDA PyTorch / PEFT / TRL Controls */
+                <div className="space-y-3">
+                  <div className="rounded border border-line bg-bg p-3 font-mono text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-muted">LOCAL CUDA GPU</span>
+                      <span className={cudaStatus?.cudaAvailable ? 'text-verified' : 'text-amber'}>
+                        {cudaStatus?.cudaAvailable ? 'CUDA READY' : 'CPU / NOT DETECTED'}
+                      </span>
+                    </div>
+                    <div className="mt-1 font-medium text-ink">
+                      {cudaStatus?.gpuName ?? 'Probing local PyTorch...'}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-muted">
+                      Python {cudaStatus?.pythonVersion ?? '—'} · PEFT {cudaStatus?.peftAvailable ? '✓' : '✗'} · TRL {cudaStatus?.trlAvailable ? '✓' : '✗'} · SymPy {cudaStatus?.sympyAvailable ? '✓' : '✗'}
+                    </div>
+                  </div>
 
-              <div className="space-y-1.5 text-xs text-ink-soft">
-                <label className="flex items-center gap-2">
-                  <input type="checkbox" checked={enableDpo} onChange={(e) => setEnableDpo(e.target.checked)} disabled={training} className="accent-accent" />
-                  <span>DPO Dead-End Contrastive Loss ({allPreferencePairs.length} pairs)</span>
-                </label>
-                <label className="flex items-center gap-2">
-                  <input type="checkbox" checked={cosineSchedule} onChange={(e) => setCosineSchedule(e.target.checked)} disabled={training} className="accent-accent" />
-                  <span>Cosine LR Annealing + 10% Linear Warmup</span>
-                </label>
-              </div>
+                  <div>
+                    <label htmlFor="cuda-model" className="block font-mono text-[11px] text-ink-soft">Base Model</label>
+                    <select id="cuda-model" value={cudaBaseModel} onChange={(e) => setCudaBaseModel(e.target.value)} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink">
+                      <option value="epochal-local-cuda">epochal-local-cuda (1.5M CUDA Transformer · Instant)</option>
+                      <option value="HuggingFaceTB/SmolLM2-135M-Instruct">SmolLM2-135M-Instruct (PEFT LoRA)</option>
+                      <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen2.5-0.5B-Instruct (PEFT LoRA)</option>
+                      <option value="Qwen/Qwen2.5-Math-1.5B-Instruct">Qwen2.5-Math-1.5B-Instruct (PEFT LoRA)</option>
+                      <option value="deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B">DeepSeek-R1-Distill-Qwen-1.5B (PEFT LoRA)</option>
+                    </select>
+                  </div>
 
-              <div className="flex gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void runLrFinder()}
-                  disabled={training || findingLr || corpora.length === 0}
-                  className="flex h-10 items-center gap-1.5 rounded-md border border-line bg-bg px-3 font-mono text-xs text-ink hover:border-accent disabled:opacity-50"
-                >
-                  <Lightning size={14} className="text-accent" />
-                  <span>{findingLr ? 'Sweeping...' : 'Auto-LR'}</span>
-                </button>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label htmlFor="cuda-method" className="block font-mono text-[11px] text-ink-soft">Objective</label>
+                      <select id="cuda-method" value={cudaMethod} onChange={(e) => setCudaMethod(e.target.value as 'sft' | 'dpo' | 'grpo')} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink">
+                        <option value="sft">SFT (Masked)</option>
+                        <option value="dpo">Exact DPO</option>
+                        <option value="grpo">Online GRPO</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="cuda-steps" className="block font-mono text-[11px] text-ink-soft">Steps</label>
+                      <input id="cuda-steps" type="number" min={5} max={200} value={cudaSteps} onChange={(e) => setCudaSteps(Number(e.target.value) || 30)} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink" />
+                    </div>
+                    <div>
+                      <label htmlFor="cuda-rank" className="block font-mono text-[11px] text-ink-soft">LoRA r</label>
+                      <input id="cuda-rank" type="number" min={0} max={32} value={cudaLoraRank} onChange={(e) => setCudaLoraRank(Number(e.target.value) || 8)} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink" />
+                    </div>
+                  </div>
 
-                {training ? (
                   <button
                     type="button"
-                    onClick={() => abortRef.current?.abort()}
-                    className="flex h-10 flex-1 items-center justify-center gap-2 rounded-md bg-danger px-4 text-sm font-medium text-white"
+                    onClick={() => void launchCudaTraining()}
+                    disabled={cudaLaunching || selectedSessionIds.length === 0}
+                    className="flex h-10 w-full items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
                   >
-                    <Stop size={15} weight="fill" />
-                    <span>Stop</span>
+                    <TerminalWindow size={15} />
+                    <span>
+                      {cudaLaunching
+                        ? 'Launching CUDA Subprocess...'
+                        : `Launch ${cudaMethod.toUpperCase()} on ${cudaStatus?.gpuName ?? 'Local CUDA'}`}
+                    </span>
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void startTraining()}
-                    disabled={corpora.length === 0 || loadingCorpus}
-                    className="flex h-10 flex-1 items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
-                  >
-                    <Play size={15} weight="fill" />
-                    <span>Train &amp; Save Model</span>
-                  </button>
-                )}
-              </div>
+                </div>
+              )}
 
-              {lrPoints.length > 0 && (
+              {lrPoints.length > 0 && computeEngine === 'webgpu' && (
                 <div className="rounded border border-line bg-bg p-2.5 font-mono text-[11px]">
-                  <div className="text-muted">Auto-LR Sweep (selected LR = {learningRate})</div>
-                  <div className="mt-1 flex flex-wrap gap-1.5 tabular-nums">
+                  <div className="text-muted">Auto-LR Sweep (selected = {learningRate})</div>
+                  <div className="mt-1 flex flex-wrap gap-1 tabular-nums">
                     {lrPoints.map((pt) => (
-                      <span
-                        key={pt.lr}
-                        className={`rounded px-1.5 py-0.5 ${
-                          pt.lr === learningRate ? 'bg-accent text-white' : 'bg-surface text-ink-soft'
-                        }`}
-                      >
+                      <span key={pt.lr} className={`rounded px-1.5 py-0.5 ${pt.lr === learningRate ? 'bg-accent text-white' : 'bg-surface text-ink-soft'}`}>
                         {pt.lr}: {pt.loss}
                       </span>
                     ))}
@@ -463,92 +555,48 @@ export function WebGPUTrainerStudio({
                 </div>
               )}
 
-              {corpusError && (
-                <div className="rounded border border-danger/30 bg-danger/5 p-2.5 text-xs text-danger">
-                  {corpusError}
-                </div>
-              )}
+              {corpusError && <div className="rounded border border-danger/30 bg-danger/5 p-2.5 text-xs text-danger">{corpusError}</div>}
 
-              {paramStats && (
+              {paramStats && computeEngine === 'webgpu' && (
                 <div className="grid grid-cols-3 gap-2 border-t border-line pt-3 font-mono text-xs tabular-nums">
-                  <div>
-                    <div className="text-[10px] text-muted">TRAINABLE</div>
-                    <div className="font-medium text-ink">{paramStats.trainable.toLocaleString()}</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-muted">TOTAL</div>
-                    <div className="font-medium text-ink">{paramStats.total.toLocaleString()}</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-muted">VOCAB</div>
-                    <div className="font-medium text-ink">{paramStats.vocabSize}</div>
-                  </div>
+                  <div><div className="text-[10px] text-muted">TRAINABLE</div><div className="font-medium text-ink">{paramStats.trainable.toLocaleString()}</div></div>
+                  <div><div className="text-[10px] text-muted">TOTAL</div><div className="font-medium text-ink">{paramStats.total.toLocaleString()}</div></div>
+                  <div><div className="text-[10px] text-muted">VOCAB</div><div className="font-medium text-ink">{paramStats.vocabSize}</div></div>
                 </div>
               )}
             </div>
 
-            {/* SFT + DPO Exports */}
+            {/* SFT, DPO & PRM Exports */}
             {corpora.length > 0 && (
               <div className="rounded-md border border-line bg-surface p-5">
                 <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-medium text-ink">SFT &amp; DPO Contrastive Corpus</h2>
+                  <h2 className="text-sm font-medium text-ink">SFT · DPO · PRM Dataset</h2>
                   <span className="font-mono text-xs text-muted tabular-nums">
-                    {allSequences.length} SFT · {allPreferencePairs.length} DPO
+                    {allSequences.length} SFT · {allPreferencePairs.length} DPO · {allPrmSteps.length} PRM
                   </span>
                 </div>
-
                 {allPreferencePairs.length > 0 && (
-                  <div className="mt-3 max-h-40 space-y-2 overflow-y-auto">
+                  <div className="mt-3 max-h-36 space-y-2 overflow-y-auto">
                     {allPreferencePairs.slice(0, 3).map((pair) => (
                       <div key={pair.id} className="rounded border border-line bg-bg p-2.5 text-[11px]">
-                        <div className="font-mono text-verified">CHOSEN: {pair.chosen.slice(0, 90)}…</div>
-                        <div className="mt-1 font-mono text-danger">REJECTED: {pair.rejected.slice(0, 90)}…</div>
+                        <div className="font-mono text-[10px] text-accent">{pair.source.toUpperCase()}</div>
+                        <div className="mt-0.5 font-mono text-verified">CHOSEN: {pair.chosen.slice(0, 80)}…</div>
+                        <div className="mt-0.5 font-mono text-danger">REJECTED: {pair.rejected.slice(0, 80)}…</div>
                       </div>
                     ))}
                   </div>
                 )}
-
                 <div className="mt-3 flex flex-wrap gap-2 border-t border-line pt-3">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadFile(
-                        `epochal-sft.jsonl`,
-                        corpora.flatMap((c) => c.jsonlLines).join('\n'),
-                        'application/jsonl',
-                      )
-                    }
-                    className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink"
-                  >
+                  <button type="button" onClick={() => downloadFile('epochal-sft.jsonl', corpora.flatMap((c) => c.jsonlLines).join('\n'), 'application/jsonl')} className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink">
                     <DownloadSimple size={13} />
                     <span>SFT .jsonl</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadFile(
-                        `epochal-dpo.jsonl`,
-                        corpora.flatMap((c) => c.dpoJsonlLines).join('\n'),
-                        'application/jsonl',
-                      )
-                    }
-                    className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink"
-                  >
+                  <button type="button" onClick={() => downloadFile('epochal-dpo.jsonl', corpora.flatMap((c) => c.dpoJsonlLines).join('\n'), 'application/jsonl')} className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink">
                     <DownloadSimple size={13} />
                     <span>DPO .jsonl</span>
                   </button>
                   {summary && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        downloadFile(
-                          `epochal-checkpoint.json`,
-                          JSON.stringify(summary.checkpoint, null, 2),
-                          'application/json',
-                        )
-                      }
-                      className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink"
-                    >
+                    <button type="button" onClick={() => downloadFile('epochal-checkpoint.json', JSON.stringify(summary.checkpoint, null, 2), 'application/json')} className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink">
                       <DownloadSimple size={13} />
                       <span>Weights</span>
                     </button>
@@ -557,35 +605,23 @@ export function WebGPUTrainerStudio({
               </div>
             )}
 
-            {/* Persistent IndexedDB Checkpoints */}
+            {/* Saved IndexedDB Models */}
             <div className="rounded-md border border-line bg-surface p-5">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-medium text-ink">Saved IndexedDB Models</h2>
                 <span className="font-mono text-xs text-muted">{savedCheckpoints.length} saved</span>
               </div>
               {savedCheckpoints.length === 0 ? (
-                <p className="mt-2 text-xs text-muted">
-                  Trained models automatically save to IndexedDB and can be deployed back inside any Time Portal.
-                </p>
+                <p className="mt-2 text-xs text-muted">WebGPU checkpoints auto-save here for deployment inside Time Portals.</p>
               ) : (
                 <div className="mt-3 space-y-2">
-                  {savedCheckpoints.slice(0, 5).map((ck) => (
+                  {savedCheckpoints.slice(0, 4).map((ck) => (
                     <div key={ck.id} className="flex items-center justify-between gap-2 rounded border border-line bg-bg px-3 py-2 text-xs">
                       <div className="min-w-0">
                         <div className="truncate font-medium text-ink">{ck.name}</div>
-                        <div className="font-mono text-[10px] text-muted tabular-nums">
-                          Loss {ck.finalLoss} · PPL {ck.finalPerplexity} · {ck.trainedEpochs.length} epoch(s)
-                        </div>
+                        <div className="font-mono text-[10px] text-muted tabular-nums">Loss {ck.finalLoss} · PPL {ck.finalPerplexity}</div>
                       </div>
-                      <button
-                        type="button"
-                        aria-label="Delete checkpoint"
-                        onClick={async () => {
-                          await deleteCheckpointFromIdb(ck.id);
-                          await refreshSaved();
-                        }}
-                        className="p-1 text-muted hover:text-danger"
-                      >
+                      <button type="button" aria-label="Delete checkpoint" onClick={async () => { await deleteCheckpointFromIdb(ck.id); await refreshSaved(); }} className="p-1 text-muted hover:text-danger">
                         <Trash size={14} />
                       </button>
                     </div>
@@ -595,193 +631,292 @@ export function WebGPUTrainerStudio({
             </div>
           </section>
 
-          {/* Right Live Telemetry, Loss Curve, Attention Inspector & Generation */}
+          {/* RIGHT COLUMN: Live Telemetry for WebGPU OR Local CUDA PyTorch */}
           <section className="space-y-6 lg:col-span-8">
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div className="rounded-md border border-line bg-surface p-4">
-                <div className="font-mono text-[11px] text-muted">STEP</div>
-                <div className="mt-1 font-mono text-2xl font-medium text-ink tabular-nums">
-                  {latestMetric ? `${latestMetric.step}/${latestMetric.totalSteps}` : `0/${steps}`}
-                </div>
-              </div>
-              <div className="rounded-md border border-line bg-surface p-4">
-                <div className="font-mono text-[11px] text-muted">LOSS</div>
-                <div className="mt-1 font-mono text-2xl font-medium text-accent tabular-nums">
-                  {latestMetric ? latestMetric.loss.toFixed(4) : '—'}
-                </div>
-              </div>
-              <div className="rounded-md border border-line bg-surface p-4">
-                <div className="font-mono text-[11px] text-muted">PERPLEXITY</div>
-                <div className="mt-1 font-mono text-2xl font-medium text-ink tabular-nums">
-                  {latestMetric ? latestMetric.perplexity.toFixed(2) : '—'}
-                </div>
-              </div>
-              <div className="rounded-md border border-line bg-surface p-4">
-                <div className="font-mono text-[11px] text-muted">THROUGHPUT</div>
-                <div className="mt-1 font-mono text-2xl font-medium text-ink tabular-nums">
-                  {latestMetric ? `${latestMetric.tokensPerSec.toLocaleString()} t/s` : '—'}
-                </div>
-              </div>
-            </div>
-
-            <div className="rounded-md border border-line bg-surface p-5">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-medium text-ink">Training Loss Trajectory</h3>
-                  <p className="text-xs text-muted">
-                    {latestMetric ? `Current Cosine LR: ${latestMetric.lr.toFixed(4)} · Grad Norm: ${latestMetric.gradNorm.toFixed(3)}` : 'Cross-entropy + DPO contrastive loss per update'}
-                  </p>
-                </div>
-                {summary && (
-                  <span className="rounded bg-verified/10 px-2.5 py-1 font-mono text-xs text-verified tabular-nums">
-                    {summary.initialLoss.toFixed(3)} → {summary.finalLoss.toFixed(3)}
-                  </span>
-                )}
-              </div>
-
-              <div className="mt-4 h-44 w-full rounded border border-line bg-bg p-3">
-                {metrics.length < 2 ? (
-                  <div className="flex h-full items-center justify-center font-mono text-xs text-muted">
-                    <Cpu size={16} className="mr-2" />
-                    Press &quot;Train &amp; Save Model&quot; to stream real-time gradient descent metrics.
-                  </div>
-                ) : (
-                  <svg viewBox="0 0 640 150" className="h-full w-full" role="img" aria-label="Training loss line chart">
-                    {[0.25, 0.5, 0.75].map((frac) => (
-                      <line key={frac} x1={32} x2={624} y1={14 + frac * 118} y2={14 + frac * 118} stroke="#DFE3EA" strokeDasharray="3 3" />
-                    ))}
-                    <polyline
-                      fill="none"
-                      stroke="#1E3A8A"
-                      strokeWidth="2.2"
-                      points={metrics
-                        .map((m, i) => {
-                          const x = 32 + (i / Math.max(1, metrics.length - 1)) * 590;
-                          const y = 134 - Math.min(1, m.loss / maxLoss) * 118;
-                          return `${x.toFixed(1)},${y.toFixed(1)}`;
-                        })
-                        .join(' ')}
-                    />
-                    {latestMetric && (
-                      <text x={560} y={Math.max(22, 128 - Math.min(1, latestMetric.loss / maxLoss) * 118)} fontSize="11" fontFamily="JetBrains Mono, monospace" fill="#1E3A8A">
-                        {latestMetric.loss.toFixed(3)}
-                      </text>
+            {computeEngine === 'cuda' ? (
+              <div className="space-y-6">
+                <div className="rounded-md border border-line bg-surface p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
+                    <div>
+                      <h3 className="text-sm font-medium text-ink">
+                        Local NVIDIA CUDA PyTorch / PEFT / TRL Live Console
+                      </h3>
+                      <p className="text-xs text-muted">
+                        Executes real `trainer-cuda/train_cuda.py` subprocess on {cudaStatus?.gpuName ?? 'local PyTorch'}.
+                      </p>
+                    </div>
+                    {activeCudaJob && (
+                      <span
+                        className={`rounded px-2.5 py-1 font-mono text-xs font-medium ${
+                          activeCudaJob.status === 'completed'
+                            ? 'bg-verified/10 text-verified'
+                            : activeCudaJob.status === 'running'
+                              ? 'bg-accent/10 text-accent'
+                              : 'bg-danger/10 text-danger'
+                        }`}
+                      >
+                        {activeCudaJob.status.toUpperCase()}
+                      </span>
                     )}
-                  </svg>
-                )}
-              </div>
-            </div>
-
-            {/* Before vs. After Generation + Interactive Token & Attention Inspector */}
-            {(baselineGen || summary) && (
-              <div className="space-y-4 rounded-md border border-line bg-surface p-5">
-                <h3 className="text-sm font-medium text-ink">
-                  Autoregressive Mathematical Generation: Before vs. After Training
-                </h3>
-
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                  <div className="rounded-md border border-line bg-bg p-3.5">
-                    <div className="font-mono text-[11px] uppercase tracking-wider text-muted">
-                      Before Training (Untrained)
-                    </div>
-                    <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink-soft">
-                      {baselineGen}
-                    </pre>
                   </div>
 
-                  <div className="rounded-md border border-verified/40 bg-verified/5 p-3.5">
-                    <div className="font-mono text-[11px] uppercase tracking-wider text-verified">
-                      After Training ({loraRank === 0 ? 'Full FT' : `LoRA r=${loraRank}`})
+                  {activeCudaJob ? (
+                    <div className="mt-4 space-y-4">
+                      <div className="grid grid-cols-3 gap-3 font-mono text-xs tabular-nums">
+                        <div className="rounded border border-line bg-bg p-3">
+                          <div className="text-[10px] text-muted">STEP</div>
+                          <div className="mt-0.5 text-xl font-medium text-ink">
+                            {activeCudaJob.metrics.step ?? 0}
+                          </div>
+                        </div>
+                        <div className="rounded border border-line bg-bg p-3">
+                          <div className="text-[10px] text-muted">CUDA LOSS</div>
+                          <div className="mt-0.5 text-xl font-medium text-accent">
+                            {activeCudaJob.metrics.loss !== undefined ? activeCudaJob.metrics.loss.toFixed(4) : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-line bg-bg p-3">
+                          <div className="text-[10px] text-muted">METHOD / MODEL</div>
+                          <div className="mt-0.5 truncate text-sm font-medium text-ink">
+                            {activeCudaJob.method.toUpperCase()} · {activeCudaJob.baseModel}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded border border-line bg-bg p-3 font-mono text-[11px] text-ink-soft">
+                        <div className="text-muted">OUTPUT CHECKPOINT: {activeCudaJob.outputDir}</div>
+                        <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words text-ink">
+                          {activeCudaJob.logs.join('\n')}
+                        </pre>
+                      </div>
                     </div>
-                    <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink">
-                      {summary ? summary.trainedGeneration : 'Training in progress...'}
-                    </pre>
-                  </div>
+                  ) : (
+                    <div className="py-14 text-center font-mono text-xs text-muted">
+                      Select your objective (`SFT`, `Exact DPO`, or `Online GRPO`) and click &quot;Launch on {cudaStatus?.gpuName ?? 'Local CUDA'}&quot; to run native PyTorch CUDA training.
+                    </div>
+                  )}
                 </div>
 
-                {/* Clickable Token-Probability & Attention-Head Inspector */}
-                {summary && summary.tokenInspections.length > 0 && (
-                  <div className="rounded-md border border-line bg-bg p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-medium text-ink">
-                        Interactive Token Probability &amp; Attention-Head Inspector
-                      </span>
-                      <span className="font-mono text-[11px] text-muted">
-                        Click any generated token below
-                      </span>
-                    </div>
-
-                    <div className="mt-2.5 flex flex-wrap gap-1 font-mono text-xs">
-                      {summary.tokenInspections.map((ti, idx) => (
+                {cudaJobs.length > 0 && (
+                  <div className="rounded-md border border-line bg-surface p-5">
+                    <h3 className="text-sm font-medium text-ink">Recent CUDA Runs</h3>
+                    <div className="mt-3 space-y-2">
+                      {cudaJobs.map((j) => (
                         <button
-                          key={idx}
+                          key={j.id}
                           type="button"
-                          onClick={() => setSelectedTokenIdx(idx)}
-                          className={`rounded border px-1.5 py-0.5 transition-colors ${
-                            idx === selectedTokenIdx
-                              ? 'border-accent bg-accent text-white'
-                              : 'border-line bg-surface text-ink hover:border-accent'
-                          }`}
+                          onClick={() => setActiveCudaJob(j)}
+                          className="flex w-full items-center justify-between rounded border border-line bg-bg px-3 py-2 text-left font-mono text-xs hover:border-accent"
                         >
-                          {ti.token.trim() === '' ? '␠' : ti.token}
+                          <span className="text-ink">{j.id} · {j.method.toUpperCase()} · {j.baseModel}</span>
+                          <span className={j.status === 'completed' ? 'text-verified' : 'text-accent'}>
+                            {j.status.toUpperCase()} {j.metrics.loss !== undefined ? `(loss ${j.metrics.loss})` : ''}
+                          </span>
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                  <div className="rounded-md border border-line bg-surface p-3.5">
+                    <div className="font-mono text-[10px] text-muted">STEP</div>
+                    <div className="mt-1 font-mono text-xl font-medium text-ink tabular-nums">
+                      {latestMetric ? `${latestMetric.step}/${latestMetric.totalSteps}` : `0/${steps}`}
+                    </div>
+                  </div>
+                  <div className="rounded-md border border-line bg-surface p-3.5">
+                    <div className="font-mono text-[10px] text-muted">MASKED LOSS</div>
+                    <div className="mt-1 font-mono text-xl font-medium text-accent tabular-nums">
+                      {latestMetric ? latestMetric.loss.toFixed(4) : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-md border border-line bg-surface p-3.5">
+                    <div className="font-mono text-[10px] text-muted">VAL LOSS</div>
+                    <div className="mt-1 font-mono text-xl font-medium text-ink tabular-nums">
+                      {latestMetric ? latestMetric.valLoss.toFixed(4) : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-md border border-line bg-surface p-3.5">
+                    <div className="font-mono text-[10px] text-muted">DPO WIN RATE</div>
+                    <div className="mt-1 font-mono text-xl font-medium text-verified tabular-nums">
+                      {latestMetric ? `${Math.round(latestMetric.dpoWinRate * 100)}%` : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-md border border-line bg-surface p-3.5">
+                    <div className="font-mono text-[10px] text-muted">THROUGHPUT</div>
+                    <div className="mt-1 font-mono text-xl font-medium text-ink tabular-nums">
+                      {latestMetric ? `${latestMetric.tokensPerSec.toLocaleString()} t/s` : '—'}
+                    </div>
+                  </div>
+                </div>
 
-                    {inspectedTok && (
-                      <div className="mt-3 grid grid-cols-1 gap-4 border-t border-line pt-3 md:grid-cols-2">
-                        <div>
-                          <div className="font-mono text-[11px] text-muted">
-                            TOP-5 NEXT-TOKEN PROBABILITIES
-                          </div>
-                          <div className="mt-1.5 space-y-1">
-                            {inspectedTok.topK.map((cand, cIdx) => (
-                              <div key={cIdx} className="flex items-center gap-2 font-mono text-[11px]">
-                                <span className="w-24 truncate text-ink">
-                                  {cand.token.trim() === '' ? '␠' : cand.token}
-                                </span>
-                                <div className="h-2 flex-1 rounded bg-surface">
-                                  <div
-                                    className="h-2 rounded bg-accent"
-                                    style={{ width: `${Math.round(cand.prob * 100)}%` }}
-                                  />
-                                </div>
-                                <span className="w-12 text-right text-ink-soft tabular-nums">
-                                  {(cand.prob * 100).toFixed(1)}%
-                                </span>
+                {/* Chronological Transfer Evaluation Card */}
+                {summary && (
+                  <div className="rounded-md border border-verified/30 bg-surface p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-mono text-xs font-medium text-verified">
+                        {summary.transferEval.mode === 'chronological_future_split'
+                          ? 'CHRONOLOGICAL TRANSFER EVAL (TRAIN ON PAST → EVAL ON HELD-OUT FUTURE)'
+                          : 'HELD-OUT GENERALIZATION EVAL'}
+                      </div>
+                      <span className="rounded bg-verified/10 px-2 py-0.5 font-mono text-xs text-verified tabular-nums">
+                        DPO Margin: {summary.finalDpoMargin >= 0 ? '+' : ''}{summary.finalDpoMargin.toFixed(3)} · Val PPL Δ {summary.transferEval.perplexityReductionPct}%
+                      </span>
+                    </div>
+                    <div className="mt-2 grid grid-cols-1 gap-2 font-mono text-[11px] text-ink-soft sm:grid-cols-3">
+                      <div>Train: {summary.transferEval.trainLabels.join(', ')}</div>
+                      <div>Held-Out Eval: {summary.transferEval.valLabels.join(', ')}</div>
+                      <div>Val PPL: {summary.transferEval.valInitialPerplexity} → <strong className="text-ink">{summary.transferEval.valFinalPerplexity}</strong></div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-md border border-line bg-surface p-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-sm font-medium text-ink">Prompt-Masked SFT + Exact DPO Loss Trajectory</h3>
+                      <p className="text-xs text-muted">
+                        {latestMetric
+                          ? `Cosine LR: ${latestMetric.lr.toFixed(4)} · DPO Loss: ${latestMetric.dpoLoss.toFixed(3)} · Grad Norm: ${latestMetric.gradNorm.toFixed(3)}`
+                          : 'Solid: Train Loss · Dashed: Held-Out Validation Loss'}
+                      </p>
+                    </div>
+                    {summary && (
+                      <span className="rounded bg-verified/10 px-2.5 py-1 font-mono text-xs text-verified tabular-nums">
+                        {summary.initialLoss.toFixed(3)} → {summary.finalLoss.toFixed(3)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-4 h-44 w-full rounded border border-line bg-bg p-3">
+                    {metrics.length < 2 ? (
+                      <div className="flex h-full items-center justify-center font-mono text-xs text-muted">
+                        <Cpu size={16} className="mr-2" />
+                        Press &quot;Train WebGPU&quot; to run Prompt-Masked SFT + Exact Bradley-Terry DPO.
+                      </div>
+                    ) : (
+                      <svg viewBox="0 0 640 150" className="h-full w-full" role="img" aria-label="Training and validation loss chart">
+                        {[0.25, 0.5, 0.75].map((frac) => (
+                          <line key={frac} x1={32} x2={624} y1={14 + frac * 118} y2={14 + frac * 118} stroke="#DFE3EA" strokeDasharray="3 3" />
+                        ))}
+                        <polyline
+                          fill="none"
+                          stroke="#94A3B8"
+                          strokeWidth="1.6"
+                          strokeDasharray="4 4"
+                          points={metrics
+                            .map((m, i) => {
+                              const x = 32 + (i / Math.max(1, metrics.length - 1)) * 590;
+                              const y = 134 - Math.min(1, m.valLoss / maxLoss) * 118;
+                              return `${x.toFixed(1)},${y.toFixed(1)}`;
+                            })
+                            .join(' ')}
+                        />
+                        <polyline
+                          fill="none"
+                          stroke="#1E3A8A"
+                          strokeWidth="2.2"
+                          points={metrics
+                            .map((m, i) => {
+                              const x = 32 + (i / Math.max(1, metrics.length - 1)) * 590;
+                              const y = 134 - Math.min(1, m.loss / maxLoss) * 118;
+                              return `${x.toFixed(1)},${y.toFixed(1)}`;
+                            })
+                            .join(' ')}
+                        />
+                        {latestMetric && (
+                          <text x={556} y={Math.max(22, 128 - Math.min(1, latestMetric.loss / maxLoss) * 118)} fontSize="11" fontFamily="JetBrains Mono, monospace" fill="#1E3A8A">
+                            {latestMetric.loss.toFixed(3)}
+                          </text>
+                        )}
+                      </svg>
+                    )}
+                  </div>
+                </div>
+
+                {(baselineGen || summary) && (
+                  <div className="space-y-4 rounded-md border border-line bg-surface p-5">
+                    <h3 className="text-sm font-medium text-ink">Autoregressive Generation &amp; Token Attention Inspector</h3>
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                      <div className="rounded-md border border-line bg-bg p-3.5">
+                        <div className="font-mono text-[11px] uppercase tracking-wider text-muted">Before Training</div>
+                        <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink-soft">{baselineGen}</pre>
+                      </div>
+                      <div className="rounded-md border border-verified/40 bg-verified/5 p-3.5">
+                        <div className="font-mono text-[11px] uppercase tracking-wider text-verified">After Prompt-Masked SFT + Exact DPO</div>
+                        <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink">
+                          {summary ? summary.trainedGeneration : 'Training in progress...'}
+                        </pre>
+                      </div>
+                    </div>
+
+                    {summary && summary.tokenInspections.length > 0 && (
+                      <div className="rounded-md border border-line bg-bg p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-medium text-ink">Interactive Token Probability &amp; Attention-Head Inspector</span>
+                          <span className="font-mono text-[11px] text-muted">Click any generated token</span>
+                        </div>
+                        <div className="mt-2.5 flex flex-wrap gap-1 font-mono text-xs">
+                          {summary.tokenInspections.map((ti, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setSelectedTokenIdx(idx)}
+                              className={`rounded border px-1.5 py-0.5 ${
+                                idx === selectedTokenIdx ? 'border-accent bg-accent text-white' : 'border-line bg-surface text-ink hover:border-accent'
+                              }`}
+                            >
+                              {ti.token.trim() === '' ? '␠' : ti.token}
+                            </button>
+                          ))}
+                        </div>
+                        {inspectedTok && (
+                          <div className="mt-3 grid grid-cols-1 gap-4 border-t border-line pt-3 md:grid-cols-2">
+                            <div>
+                              <div className="font-mono text-[11px] text-muted">TOP-5 NEXT-TOKEN PROBABILITIES</div>
+                              <div className="mt-1.5 space-y-1">
+                                {inspectedTok.topK.map((cand, cIdx) => (
+                                  <div key={cIdx} className="flex items-center gap-2 font-mono text-[11px]">
+                                    <span className="w-24 truncate text-ink">{cand.token.trim() === '' ? '␠' : cand.token}</span>
+                                    <div className="h-2 flex-1 rounded bg-surface">
+                                      <div className="h-2 rounded bg-accent" style={{ width: `${Math.round(cand.prob * 100)}%` }} />
+                                    </div>
+                                    <span className="w-12 text-right text-ink-soft tabular-nums">{(cand.prob * 100).toFixed(1)}%</span>
+                                  </div>
+                                ))}
                               </div>
-                            ))}
+                            </div>
+                            <div>
+                              <div className="font-mono text-[11px] text-muted">HEAD-0 ATTENTION HEATMAP</div>
+                              <div className="mt-1.5 flex flex-wrap gap-1 font-mono text-[10px]">
+                                {inspectedTok.contextTokens.slice(-24).map((ctxTok, ci, arr) => {
+                                  const realIdx = inspectedTok.contextTokens.length - arr.length + ci;
+                                  const weight = inspectedTok.headAttentions[0]?.[realIdx] ?? 0;
+                                  return (
+                                    <span
+                                      key={ci}
+                                      className="rounded px-1 py-0.5"
+                                      style={{
+                                        backgroundColor: `rgba(30, 58, 138, ${Math.min(0.85, weight * 4).toFixed(2)})`,
+                                        color: weight * 4 > 0.45 ? '#FFFFFF' : '#111318',
+                                      }}
+                                    >
+                                      {ctxTok.trim() === '' ? '␠' : ctxTok}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            </div>
                           </div>
-                        </div>
-
-                        <div>
-                          <div className="font-mono text-[11px] text-muted">
-                            HEAD-0 ATTENTION HEATMAP OVER CONTEXT
-                          </div>
-                          <div className="mt-1.5 flex flex-wrap gap-1 font-mono text-[10px]">
-                            {inspectedTok.contextTokens.slice(-24).map((ctxTok, ci, arr) => {
-                              const realIdx = inspectedTok.contextTokens.length - arr.length + ci;
-                              const weight = inspectedTok.headAttentions[0]?.[realIdx] ?? 0;
-                              return (
-                                <span
-                                  key={ci}
-                                  className="rounded px-1 py-0.5 text-ink"
-                                  style={{
-                                    backgroundColor: `rgba(30, 58, 138, ${Math.min(0.85, weight * 4).toFixed(2)})`,
-                                    color: weight * 4 > 0.45 ? '#FFFFFF' : '#111318',
-                                  }}
-                                >
-                                  {ctxTok.trim() === '' ? '␠' : ctxTok}
-                                </span>
-                              );
-                            })}
-                          </div>
-                        </div>
+                        )}
                       </div>
                     )}
                   </div>
                 )}
-              </div>
+              </>
             )}
           </section>
         </div>

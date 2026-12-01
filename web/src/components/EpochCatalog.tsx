@@ -34,13 +34,13 @@ export function EpochCatalog({
       <section className="grid grid-cols-1 gap-8 border-b border-line pb-8 lg:grid-cols-12 lg:items-end">
         <div className="lg:col-span-7">
           <p className="font-mono text-xs uppercase tracking-[0.18em] text-accent">
-            Temporal Mathematical Sandbox · v2.0
+            Temporal Mathematical Sandbox · v3.0
           </p>
           <h1 className="mt-3 text-4xl font-medium tracking-tight text-ink md:text-5xl">
             Send AI agents back before the theorem existed.
           </h1>
           <p className="mt-3 max-w-[62ch] text-base leading-relaxed text-ink-soft">
-            Freeze archives, calculus tools, and peers to the exact cutoff year. Unlock sealed derivations only after proof, then train WebGPU models on SFT + DPO traces.
+            Freeze archives, discovery tools, and peers to the exact cutoff year. Run parallel Tree-Search + PSLQ, unlock sealed derivations only after proof, then train via Browser WebGPU or Local CUDA PyTorch.
           </p>
         </div>
 

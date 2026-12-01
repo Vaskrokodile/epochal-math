@@ -67,6 +67,7 @@ describe('WebGPU Math Transformer, LoRA, DPO & Attention Inspector v2', () => {
     const corpus = {
       epochId: 'basel-1734' as const,
       title: 'Basel Test Corpus',
+      cutoffYear: 1734,
       sequences: [
         {
           id: 'seq-1',
@@ -80,14 +81,17 @@ describe('WebGPU Math Transformer, LoRA, DPO & Attention Inspector v2', () => {
       preferencePairs: [
         {
           id: 'dpo-1',
+          source: 'historical_dead_end' as const,
           prompt: 'Derive the Basel sum.',
           chosen: '<THOUGHT>Expand sin(x)/x and match x^2 coefficients.</THOUGHT>',
           rejected: '<THOUGHT>Try telescoping rational fractions indefinitely.</THOUGHT>',
           reason: 'Prefers root product over telescoping dead end',
         },
       ],
+      prmSteps: [],
       jsonlLines: [],
       dpoJsonlLines: [],
+      grpoPrompts: [],
       totalTokensEstimate: 40,
     };
 

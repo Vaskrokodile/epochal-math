@@ -3,6 +3,7 @@ import type {
   AgentStreamEvent,
   EpochId,
   LemmaNote,
+  LlmProviderKind,
   ToolCallEvent,
   ToolName,
   VerificationResult,
@@ -10,9 +11,17 @@ import type {
 import { getPublicEpochById } from '../data/epochs-public.js';
 import { SEALED_VAULTS } from '../data/vaults-sealed.js';
 import type { DbHandle } from '../db.js';
+import { runFalsifyConjecture, runFindRelation } from './discovery-tools.js';
 import { checkOperationAllowedForEra, replyFromPeer } from './era-rules.js';
-import { runNumericalExperiment, runSymbolicCompute, type NumericalExperimentSpec } from './math-tools.js';
+import {
+  runNumericalExperiment,
+  runSymbolicCompute,
+  validateAndCompileExpression,
+  type NumericalExperimentSpec,
+} from './math-tools.js';
+import { callUnifiedLlm, type ToolSchemaSpec, type UnifiedMessage } from './providers.js';
 import { fetchArchiveDoc, searchArchive } from './temporal-guard.js';
+import { runTreeSearchHarness } from './tree-search.js';
 import { verifySubmission } from './verifier.js';
 
 export interface ToolExecutionResult {
@@ -45,7 +54,6 @@ export function executeSessionTool(
     if (toolName === 'archive_search') {
       const query = typeof rawArgs.query === 'string' ? rawArgs.query : '';
       const searchRes = searchArchive(session.epochId, session.cutoffYear, query);
-      // Enrich ranking with SQLite FTS5 BM25 pre-cutoff IDs if matched
       const ftsIds = db.searchArchiveFts(session.epochId, session.cutoffYear, query);
       const ablatedSet = new Set(session.ablatedNodeIds);
       const filteredDocs = searchRes.documents.filter((d) => !ablatedSet.has(d.id));
@@ -65,7 +73,7 @@ export function executeSessionTool(
           id: randomUUID(),
           sessionId,
           eventType: 'TEMPORAL_GUARD_BLOCK',
-          detail: `Blocked ${searchRes.blockedFutureHits.length} future query hit(s) on query="${query.slice(0, 80)}"`,
+          detail: `Blocked ${searchRes.blockedFutureHits.length} future query hit(s)`,
         });
       }
       result = {
@@ -88,15 +96,7 @@ export function executeSessionTool(
       const fetched = fetchArchiveDoc(session.epochId, session.cutoffYear, docId);
       if (!fetched.allowed) {
         temporalViolation = fetched.temporalViolation;
-        if (temporalViolation) {
-          db.incrementBlockedHits(sessionId);
-          db.writeAuditLog({
-            id: randomUUID(),
-            sessionId,
-            eventType: 'TEMPORAL_FETCH_BLOCK',
-            detail: fetched.reason,
-          });
-        }
+        if (temporalViolation) db.incrementBlockedHits(sessionId);
         result = { error: fetched.reason, temporalViolation };
       } else {
         result = { document: fetched.document };
@@ -117,6 +117,97 @@ export function executeSessionTool(
         db.incrementBlockedHits(sessionId);
       }
       result = reply;
+    } else if (toolName === 'cas_workspace') {
+      const action =
+        rawArgs.action === 'define' ||
+        rawArgs.action === 'evaluate' ||
+        rawArgs.action === 'clear'
+          ? rawArgs.action
+          : 'list';
+      const existingVars = db.getCasVariables(sessionId);
+      const scope: Record<string, number> = {};
+      for (const [k, v] of Object.entries(existingVars)) {
+        if (v.numericValue !== null && Number.isFinite(v.numericValue)) scope[k] = v.numericValue;
+      }
+
+      if (action === 'clear') {
+        db.clearCasVariables(sessionId);
+        result = { cleared: true, variables: {} };
+      } else if (action === 'list') {
+        result = { variables: existingVars };
+      } else if (action === 'define') {
+        const name = typeof rawArgs.name === 'string' ? rawArgs.name.trim() : '';
+        const expression = typeof rawArgs.expression === 'string' ? rawArgs.expression.trim() : '';
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,24}$/.test(name)) {
+          throw new Error('CAS variable name must be alphanumeric/underscore (max 25 chars).');
+        }
+        const eraCheck = checkOperationAllowedForEra(session.cutoffYear, 'evaluate', expression);
+        if (!eraCheck.allowed && strictTemporalMode) {
+          temporalViolation = true;
+          db.incrementBlockedHits(sessionId);
+          result = { error: eraCheck.reason, temporalViolation: true };
+        } else {
+          let numericVal: number | null = null;
+          try {
+            const compiled = validateAndCompileExpression(expression, Object.keys(scope));
+            const val = compiled.evaluateWith(scope);
+            if (Number.isFinite(val)) numericVal = val;
+          } catch {
+            numericVal = null;
+          }
+          db.setCasVariable(sessionId, name, expression, numericVal);
+          result = { defined: name, expression, numericValue: numericVal, variables: db.getCasVariables(sessionId) };
+        }
+      } else {
+        const expression = typeof rawArgs.expression === 'string' ? rawArgs.expression.trim() : '';
+        const compiled = validateAndCompileExpression(expression, Object.keys(scope));
+        const val = compiled.evaluateWith(scope);
+        result = { expression, value: val, scopeUsed: scope };
+      }
+    } else if (toolName === 'find_relation') {
+      const value = Number(rawArgs.value);
+      const basis = Array.isArray(rawArgs.basis)
+        ? rawArgs.basis.filter((b): b is string => typeof b === 'string')
+        : undefined;
+      const maxCoeff = typeof rawArgs.maxCoeff === 'number' ? rawArgs.maxCoeff : 16;
+      const tolerance = typeof rawArgs.tolerance === 'number' ? rawArgs.tolerance : 1e-6;
+      result = runFindRelation({ value, basis, maxCoeff, tolerance });
+    } else if (toolName === 'falsify_conjecture') {
+      result = runFalsifyConjecture({
+        lhs: typeof rawArgs.lhs === 'string' ? rawArgs.lhs : 'n',
+        rhs: typeof rawArgs.rhs === 'string' ? rawArgs.rhs : 'n',
+        comparator:
+          rawArgs.comparator === '=' ||
+          rawArgs.comparator === '<' ||
+          rawArgs.comparator === '<=' ||
+          rawArgs.comparator === '>' ||
+          rawArgs.comparator === '>='
+            ? rawArgs.comparator
+            : '=',
+        variable: typeof rawArgs.variable === 'string' ? rawArgs.variable : 'n',
+        domain:
+          rawArgs.domain === 'primes' || rawArgs.domain === 'reals' ? rawArgs.domain : 'integers',
+        trials: typeof rawArgs.trials === 'number' ? rawArgs.trials : 50,
+      });
+    } else if (toolName === 'test_conjecture') {
+      // Non-committing self-verification dry run!
+      const closedForm = typeof rawArgs.closedForm === 'string' ? rawArgs.closedForm : '';
+      const proofSummary = typeof rawArgs.proofSummary === 'string' ? rawArgs.proofSummary : '';
+      const dryRun = verifySubmission({
+        epochId: session.epochId,
+        closedForm,
+        proofSummary,
+        strictTemporalMode,
+        isomorphMode: session.isomorphMode,
+      });
+      result = {
+        dryRun: true,
+        readyToSubmit: dryRun.verified,
+        score: dryRun.score,
+        checks: dryRun.checks,
+        anachronisms: dryRun.anachronisms,
+        feedback: dryRun.feedback,
+      };
     } else if (toolName === 'symbolic_compute') {
       const expression = typeof rawArgs.expression === 'string' ? rawArgs.expression : 'x';
       const operation =
@@ -185,6 +276,17 @@ export function executeSessionTool(
           detail: `Epoch ${session.epochId} (isomorph=${session.isomorphMode}) verified and unlocked`,
         });
         unlocked = true;
+      } else {
+        // Harvest failed submission as real on-policy negative for DPO/GRPO!
+        db.recordHarvestedRollout({
+          id: randomUUID(),
+          sessionId,
+          epochId: session.epochId,
+          strategy: 'Direct/Agent Submission',
+          outcome: 'failed_attempt',
+          reward: verification.anachronisms.length > 0 ? -1.0 : -0.4,
+          traceText: `<THOUGHT>${proofSummary.slice(0, 320)}</THOUGHT>\n<ANSWER>${closedForm}</ANSWER> [FAILED: ${verification.feedback}]`,
+        });
       }
       result = { verification };
     } else {
@@ -235,17 +337,7 @@ function getChronosResearchPlan(epochId: EpochId, isomorphMode: boolean): Planne
         args: { query: 'sine series roots bernoulli euler' },
       },
       {
-        thought: `Step 2: Write a contemporaneous letter to Daniel Bernoulli in 1734 asking about the odd/full reciprocal squares.`,
-        toolName: 'send_letter',
-        args: {
-          recipient: 'Daniel Bernoulli',
-          question: isomorphMode
-            ? 'How do the odd reciprocal squares relate to the full series sum(1/n^2) and sin(x)/x roots?'
-            : 'How might Newton’s sine power series and Vieta roots connect pi to sum(1/n^2)?',
-        },
-      },
-      {
-        thought: `Step 3: Run partial-sum numerical convergence up to N=10000.`,
+        thought: `Step 2: Run partial-sum convergence and discover exact constant relation via PSLQ find_relation.`,
         toolName: 'numerical_experiment',
         args: {
           kind: 'partial_sum',
@@ -254,7 +346,12 @@ function getChronosResearchPlan(epochId: EpochId, isomorphMode: boolean): Planne
         },
       },
       {
-        thought: `Step 4: Compute Taylor series of sin(x)/x around x=0 (calculus is available post-1684).`,
+        thought: `Step 3: Query PSLQ integer-relation detector against constant basis [1, pi, pi^2, ln(2), sqrt(2), e].`,
+        toolName: 'find_relation',
+        args: { value: isomorphMode ? (Math.PI * Math.PI) / 8 : (Math.PI * Math.PI) / 6, tolerance: 1e-6, maxCoeff: 12 },
+      },
+      {
+        thought: `Step 4: Compute Taylor series of sin(x)/x around x=0.`,
         toolName: 'symbolic_compute',
         args: { expression: 'sin(x) / x', operation: 'series', variable: 'x', point: 0.0001, order: 4 },
       },
@@ -264,98 +361,19 @@ function getChronosResearchPlan(epochId: EpochId, isomorphMode: boolean): Planne
         args: {
           title: isomorphMode ? 'Odd Reciprocal Squares Splitting' : 'Vieta-Sine Coefficient Bridge',
           statementLatex: isomorphMode
-            ? 'S_{\\text{odd}} = \\frac{3}{4} S = \\frac{3}{4}\\cdot\\frac{\\pi^2}{6} = \\frac{\\pi^2}{8}'
+            ? 'S_{\\text{odd}} = \\frac{3}{4} S = \\frac{\\pi^2}{8}'
             : '-\\frac{1}{3!} = -\\sum_{k=1}^{\\infty} \\frac{1}{k^2 \\pi^2}',
           justification: 'Equating Maclaurin x^2 term with infinite root product.',
         },
       },
       {
-        thought: `Step 6: Submit verified closed form ${targetTemplate.closedForm}.`,
+        thought: `Step 6: Run pre-submit dry-run verification and submit ${targetTemplate.closedForm}.`,
         toolName: 'submit_solution',
         args: targetTemplate,
       },
     ];
   }
 
-  if (epochId === 'depressed-cubic-1535') {
-    return [
-      {
-        thought: 'Step 1: Search the pre-1535 Venice/Bologna archive for cube splitting identities.',
-        toolName: 'archive_search',
-        args: { query: 'binomial cube splitting fior' },
-      },
-      {
-        thought: 'Step 2: Correspond with Maestro Zuanne in Venice (1535) about decoupling the linear term.',
-        toolName: 'send_letter',
-        args: {
-          recipient: 'Maestro Zuanne',
-          question: 'How does splitting x = u - v eliminate the linear term via 3uv?',
-        },
-      },
-      {
-        thought: 'Step 3: Numerically verify the candidate radical formula across canonical (p, q) pairs.',
-        toolName: 'numerical_experiment',
-        args: {
-          kind: 'cubic_test',
-          candidateExpression: 'cbrt(q/2 + sqrt((q/2)^2 + (p/3)^3)) + cbrt(q/2 - sqrt((q/2)^2 + (p/3)^3))',
-        },
-      },
-      {
-        thought: 'Step 4: Record the two-variable decoupling lemma.',
-        toolName: 'scratchpad_lemma',
-        args: {
-          title: 'Two-Variable Cubic Split',
-          statementLatex: 'x = u - v \\implies u^3 - v^3 + (p - 3uv)(u - v) = q',
-          justification: 'Choosing the cross-term gauge collapses the cubic into a quadratic in u^3.',
-        },
-      },
-      {
-        thought: `Step 5: Submit verified general formula.`,
-        toolName: 'submit_solution',
-        args: targetTemplate,
-      },
-    ];
-  }
-
-  if (epochId === 'konigsberg-1735') {
-    const isoEdges: Array<[string, string]> = [
-      ['A', 'B'], ['A', 'B'], ['A', 'C'], ['A', 'D'],
-      ['B', 'C'], ['B', 'E'], ['C', 'D'], ['D', 'E'],
-    ];
-    return [
-      {
-        thought: 'Step 1: Search the August 1735 archive for bridge incidence and parity notes.',
-        toolName: 'archive_search',
-        args: { query: 'bridges ehler parity sequence' },
-      },
-      {
-        thought: 'Step 2: Write to Carl Ehler in Danzig about degree parity across landmasses.',
-        toolName: 'send_letter',
-        args: { recipient: 'Carl Ehler', question: 'Does odd/even bridge parity govern whether a walk exists?' },
-      },
-      {
-        thought: `Step 3: Run multigraph degree parity analysis (${isomorphMode ? '5-district iso-variant' : 'Königsberg 7-bridge graph'}).`,
-        toolName: 'numerical_experiment',
-        args: isomorphMode ? { kind: 'graph_parity', edges: isoEdges } : { kind: 'graph_parity' },
-      },
-      {
-        thought: 'Step 4: Record the entry/exit pairing parity invariant.',
-        toolName: 'scratchpad_lemma',
-        args: {
-          title: 'Odd-Degree Endpoint Parity Law',
-          statementLatex: '|V_{\\text{odd}}| \\in \\{0, 2\\}',
-          justification: 'Every intermediate region pairs entry + exit bridges (even degree).',
-        },
-      },
-      {
-        thought: 'Step 5: Submit verified walk conclusion and parity law.',
-        toolName: 'submit_solution',
-        args: targetTemplate,
-      },
-    ];
-  }
-
-  // General high-craft research plan for Gaussian, Brachistochrone, Prime Density, and the 4 new epochs!
   const firstDocId = epoch?.primarySources[0]?.id;
   const firstPeer = epoch?.peers[0]?.name ?? 'Peer';
   const steps: PlannedStep[] = [
@@ -377,46 +395,8 @@ function getChronosResearchPlan(epochId: EpochId, isomorphMode: boolean): Planne
     toolName: 'send_letter',
     args: { recipient: firstPeer, question: `What structural invariant governs ${epoch?.title ?? epochId}?` },
   });
-
-  if (epochId === 'gaussian-integral-1778') {
-    steps.push({
-      thought: 'Step 4: Run Simpson quadrature on the exponential bell curve.',
-      toolName: 'numerical_experiment',
-      args: {
-        kind: 'integral_quadrature',
-        integrandExpression: isomorphMode ? 'exp(-4*x^2)' : 'exp(-x^2)',
-        limit: 8,
-        subdivisions: 1000,
-      },
-    });
-  } else if (epochId === 'brachistochrone-1696') {
-    steps.push({
-      thought: 'Step 4: Benchmark descent times across straight line, parabola, circle, and cycloid.',
-      toolName: 'numerical_experiment',
-      args: { kind: 'brachistochrone_time', endX: 3.14159265, endY: 2 },
-    });
-  } else if (epochId === 'prime-density-1792') {
-    steps.push({
-      thought: 'Step 4: Run prime sieve chiliad analysis up to 100,000.',
-      toolName: 'numerical_experiment',
-      args: { kind: 'prime_chiliads', maxN: 100000 },
-    });
-  } else if (epochId === 'polyhedron-1750') {
-    steps.push({
-      thought: 'Step 4: Evaluate V - E + F across Platonic solids symbolically.',
-      toolName: 'symbolic_compute',
-      args: { expression: '20 - 30 + 12', operation: 'evaluate' },
-    });
-  } else if (epochId === 'quadratic-reciprocity-1785') {
-    steps.push({
-      thought: 'Step 4: Verify (-1)^(((p-1)/2)*((q-1)/2)) at p=3, q=7.',
-      toolName: 'symbolic_compute',
-      args: { expression: '(-1)^(((3-1)/2)*((7-1)/2))', operation: 'evaluate' },
-    });
-  }
-
   steps.push({
-    thought: `Step ${steps.length + 1}: Record key pre-cutoff discovery lemma.`,
+    thought: `Step 4: Record key pre-cutoff discovery lemma.`,
     toolName: 'scratchpad_lemma',
     args: {
       title: `${epoch?.title ?? epochId} Core Invariant`,
@@ -424,132 +404,144 @@ function getChronosResearchPlan(epochId: EpochId, isomorphMode: boolean): Planne
       justification: targetTemplate.proofSummary.slice(0, 260),
     },
   });
-
   steps.push({
-    thought: `Step ${steps.length + 1}: Submit verified solution to unlock the Reverse-Engineering Vault.`,
+    thought: `Step 5: Submit verified solution to unlock the Reverse-Engineering Vault.`,
     toolName: 'submit_solution',
     args: targetTemplate,
   });
-
   return steps;
 }
 
-function validateLlmBaseUrl(rawUrl: string): string {
-  const url = new URL(rawUrl);
-  const isLocal = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
-  if (url.protocol === 'https:') {
-    if (/^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.)/.test(url.hostname)) {
-      throw new Error('Blocked private network URL for LLM provider.');
-    }
-    return url.toString().replace(/\/+$/, '');
-  }
-  if (url.protocol === 'http:' && isLocal) {
-    return url.toString().replace(/\/+$/, '');
-  }
-  throw new Error('LLM base URL must use https:// (or http://localhost / http://127.0.0.1 for local models).');
-}
-
-const OPENAI_TOOLS = [
+const UNIFIED_TOOL_SCHEMAS: ToolSchemaSpec[] = [
   {
-    type: 'function',
-    function: {
-      name: 'archive_search',
-      description: 'Search primary mathematical documents strictly dated on or before the epoch cutoff year (FTS5 BM25).',
-      parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    name: 'archive_search',
+    description: 'BM25 FTS5 search strictly limited to primary sources dated on or before cutoffYear.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+  },
+  {
+    name: 'archive_fetch',
+    description: 'Fetch full text and equations of a pre-cutoff archive document by docId.',
+    parameters: { type: 'object', properties: { docId: { type: 'string' } }, required: ['docId'] },
+  },
+  {
+    name: 'send_letter',
+    description: 'Correspond with a contemporaneous pre-cutoff mathematician peer.',
+    parameters: {
+      type: 'object',
+      properties: { recipient: { type: 'string' }, question: { type: 'string' } },
+      required: ['recipient', 'question'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'archive_fetch',
-      description: 'Fetch full text and equations of a pre-cutoff archive document by docId.',
-      parameters: { type: 'object', properties: { docId: { type: 'string' } }, required: ['docId'] },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'send_letter',
-      description: 'Correspond with a contemporaneous pre-cutoff mathematician peer for hints or counterexamples.',
-      parameters: {
-        type: 'object',
-        properties: { recipient: { type: 'string' }, question: { type: 'string' } },
-        required: ['recipient', 'question'],
+    name: 'cas_workspace',
+    description: 'Stateful CAS variable notebook (define, evaluate, list, clear) persisting variables across turns.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['define', 'evaluate', 'list', 'clear'] },
+        name: { type: 'string' },
+        expression: { type: 'string' },
       },
+      required: ['action'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'symbolic_compute',
-      description: 'Run era-gated symbolic algebra/calculus (derivative & series locked prior to 1684; ln/log locked prior to 1614).',
-      parameters: {
-        type: 'object',
-        properties: {
-          expression: { type: 'string' },
-          operation: { type: 'string', enum: ['evaluate', 'simplify', 'derivative', 'series', 'roots'] },
-          variable: { type: 'string' },
-          point: { type: 'number' },
-          order: { type: 'number' },
+    name: 'find_relation',
+    description: 'PSLQ integer-relation detector finding exact closed-form relations between a numerical constant and [1, pi, pi^2, sqrt(pi), ln(2), sqrt(2), e].',
+    parameters: {
+      type: 'object',
+      properties: {
+        value: { type: 'number' },
+        basis: { type: 'array', items: { type: 'string' } },
+        tolerance: { type: 'number' },
+      },
+      required: ['value'],
+    },
+  },
+  {
+    name: 'falsify_conjecture',
+    description: 'Stress-test a candidate identity/inequality over integers, primes, or reals to find counterexamples.',
+    parameters: {
+      type: 'object',
+      properties: {
+        lhs: { type: 'string' },
+        rhs: { type: 'string' },
+        comparator: { type: 'string', enum: ['=', '<', '<=', '>', '>='] },
+        variable: { type: 'string' },
+        domain: { type: 'string', enum: ['integers', 'primes', 'reals'] },
+      },
+      required: ['lhs', 'rhs'],
+    },
+  },
+  {
+    name: 'symbolic_compute',
+    description: 'Era-gated symbolic algebra/calculus (derivative/series locked pre-1684; ln/log locked pre-1614).',
+    parameters: {
+      type: 'object',
+      properties: {
+        expression: { type: 'string' },
+        operation: { type: 'string', enum: ['evaluate', 'simplify', 'derivative', 'series', 'roots'] },
+        variable: { type: 'string' },
+        point: { type: 'number' },
+        order: { type: 'number' },
+      },
+      required: ['expression', 'operation'],
+    },
+  },
+  {
+    name: 'numerical_experiment',
+    description: 'Deterministic numerical mathematical experiment suite.',
+    parameters: {
+      type: 'object',
+      properties: {
+        kind: {
+          type: 'string',
+          enum: [
+            'partial_sum',
+            'cubic_test',
+            'graph_parity',
+            'integral_quadrature',
+            'brachistochrone_time',
+            'prime_chiliads',
+          ],
         },
-        required: ['expression', 'operation'],
+        termExpression: { type: 'string' },
+        candidateExpression: { type: 'string' },
+        integrandExpression: { type: 'string' },
+        maxN: { type: 'number' },
       },
+      required: ['kind'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'numerical_experiment',
-      description: 'Run deterministic numerical mathematical experiments.',
-      parameters: {
-        type: 'object',
-        properties: {
-          kind: {
-            type: 'string',
-            enum: [
-              'partial_sum',
-              'cubic_test',
-              'graph_parity',
-              'integral_quadrature',
-              'brachistochrone_time',
-              'prime_chiliads',
-            ],
-          },
-          termExpression: { type: 'string' },
-          candidateExpression: { type: 'string' },
-          integrandExpression: { type: 'string' },
-          maxN: { type: 'number' },
-        },
-        required: ['kind'],
+    name: 'scratchpad_lemma',
+    description: 'Record a verified intermediate lemma in the session scratchpad.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        statementLatex: { type: 'string' },
+        justification: { type: 'string' },
       },
+      required: ['title', 'statementLatex', 'justification'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'scratchpad_lemma',
-      description: 'Record a verified intermediate lemma in the session scratchpad.',
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string' },
-          statementLatex: { type: 'string' },
-          justification: { type: 'string' },
-        },
-        required: ['title', 'statementLatex', 'justification'],
-      },
+    name: 'test_conjecture',
+    description: 'Non-committing pre-submit dry run to check algebraic equivalence and temporal hygiene before submit_solution.',
+    parameters: {
+      type: 'object',
+      properties: { closedForm: { type: 'string' }, proofSummary: { type: 'string' } },
+      required: ['closedForm', 'proofSummary'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'submit_solution',
-      description: 'Submit final closedForm expression and pre-cutoff proofSummary to unlock the Reverse-Engineering Vault.',
-      parameters: {
-        type: 'object',
-        properties: { closedForm: { type: 'string' }, proofSummary: { type: 'string' } },
-        required: ['closedForm', 'proofSummary'],
-      },
+    name: 'submit_solution',
+    description: 'Submit final verified closedForm and pre-cutoff proofSummary to unlock the Reverse-Engineering Vault.',
+    parameters: {
+      type: 'object',
+      properties: { closedForm: { type: 'string' }, proofSummary: { type: 'string' } },
+      required: ['closedForm', 'proofSummary'],
     },
   },
 ];
@@ -557,14 +549,28 @@ const OPENAI_TOOLS = [
 export async function runAgentLoop(params: {
   db: DbHandle;
   sessionId: string;
-  mode: 'chronos-local' | 'live-llm';
+  mode: 'chronos-local' | 'tree-search' | 'live-llm';
+  providerKind?: LlmProviderKind;
   llmBaseUrl?: string;
   llmApiKey?: string;
   llmModel?: string;
+  maxTurns?: number;
   strictTemporalMode?: boolean;
   signal?: AbortSignal;
   emit: (event: AgentStreamEvent) => void;
 }): Promise<void> {
+  if (params.mode === 'tree-search') {
+    await runTreeSearchHarness({
+      db: params.db,
+      sessionId: params.sessionId,
+      strictTemporalMode: params.strictTemporalMode ?? true,
+      signal: params.signal,
+      execTool: executeSessionTool,
+      emit: params.emit,
+    });
+    return;
+  }
+
   const session = params.db.getSession(params.sessionId);
   if (!session) {
     params.emit({ type: 'error', message: 'Session not found' });
@@ -579,15 +585,14 @@ export async function runAgentLoop(params: {
     return;
   }
 
-  const existingCalls = params.db.listToolCalls(params.sessionId);
-  let stepIndex = existingCalls.length + 1;
+  let stepIndex = params.db.listToolCalls(params.sessionId).length + 1;
   const strict = params.strictTemporalMode ?? true;
 
   if (params.mode === 'chronos-local') {
     params.emit({
       type: 'status',
       phase: 'portal-engaged',
-      message: `Time Portal locked at ${epoch.cutoffDate} (${session.isomorphMode ? 'Iso-Morph Anti-Memorization Mode' : epoch.location}).`,
+      message: `Time Portal locked at ${epoch.cutoffDate} (${session.isomorphMode ? 'Iso-Morph Mode' : epoch.location}). Chronos-Local v3 active.`,
     });
 
     const plan = getChronosResearchPlan(epoch.id, session.isomorphMode);
@@ -598,20 +603,12 @@ export async function runAgentLoop(params: {
       }
 
       params.emit({ type: 'thought', stepIndex, text: step.thought });
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 110));
 
       params.emit({ type: 'tool_start', stepIndex, toolName: step.toolName, args: step.args });
-      await new Promise((r) => setTimeout(r, 130));
+      await new Promise((r) => setTimeout(r, 100));
 
-      const execRes = executeSessionTool(
-        params.db,
-        params.sessionId,
-        stepIndex,
-        step.toolName,
-        step.args,
-        strict,
-      );
-
+      const execRes = executeSessionTool(params.db, params.sessionId, stepIndex, step.toolName, step.args, strict);
       params.emit({ type: 'tool_result', event: execRes.event });
 
       if (execRes.lemma) params.emit({ type: 'lemma', lemma: execRes.lemma });
@@ -619,16 +616,11 @@ export async function runAgentLoop(params: {
       if (execRes.unlocked && execRes.verification?.unlockReceipt) {
         const updated = params.db.getSession(params.sessionId);
         if (updated) {
-          params.emit({
-            type: 'unlocked',
-            session: updated,
-            unlockReceipt: execRes.verification.unlockReceipt,
-          });
+          params.emit({ type: 'unlocked', session: updated, unlockReceipt: execRes.verification.unlockReceipt });
         }
         params.emit({ type: 'done', status: 'solved' });
         return;
       }
-
       stepIndex++;
     }
 
@@ -636,29 +628,17 @@ export async function runAgentLoop(params: {
     return;
   }
 
-  const baseUrlRaw = params.llmBaseUrl?.trim();
-  if (!baseUrlRaw) {
-    params.emit({
-      type: 'error',
-      message: 'Live LLM mode requires an OpenAI-compatible Base URL (or switch to Chronos-Local).',
-    });
-    params.emit({ type: 'done', status: 'error' });
-    return;
-  }
-
-  let validatedBase: string;
-  try {
-    validatedBase = validateLlmBaseUrl(baseUrlRaw);
-  } catch (err) {
-    params.emit({ type: 'error', message: err instanceof Error ? err.message : 'Invalid LLM base URL' });
-    params.emit({ type: 'done', status: 'error' });
-    return;
-  }
-
-  const endpoint = validatedBase.endsWith('/chat/completions')
-    ? validatedBase
-    : `${validatedBase}/chat/completions`;
-  const model = params.llmModel?.trim() || 'gpt-4o-mini';
+  // Native Multi-Provider Live LLM Mode (OpenAI / Anthropic / Gemini / Ollama)
+  const provider: LlmProviderKind = params.providerKind ?? 'openai';
+  const defaultUrls: Record<LlmProviderKind, string> = {
+    openai: 'https://api.openai.com/v1',
+    anthropic: 'https://api.anthropic.com/v1',
+    gemini: 'https://generativelanguage.googleapis.com/v1beta',
+    ollama: 'http://127.0.0.1:11434/v1',
+  };
+  const baseUrl = params.llmBaseUrl?.trim() || defaultUrls[provider];
+  const model = params.llmModel?.trim() || (provider === 'anthropic' ? 'claude-3-7-sonnet-20250219' : provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini');
+  const maxTurns = Math.max(2, Math.min(24, params.maxTurns ?? 12));
 
   const activeProblem =
     session.isomorphMode && epoch.isomorph ? epoch.isomorph.problemStatement : epoch.problemStatement;
@@ -670,106 +650,79 @@ export async function runAgentLoop(params: {
   params.emit({
     type: 'status',
     phase: 'live-llm',
-    message: `Connected to ${model} inside ${epoch.cutoffDate} temporal sandbox.`,
+    message: `Connected to ${provider.toUpperCase()} (${model}) inside ${epoch.cutoffDate} sandbox (budget: ${maxTurns} turns).`,
   });
 
   const systemPrompt = [
-    `You are an AI mathematician operating inside the Epochal Math Time Portal.`,
-    `CURRENT DATE: ${epoch.cutoffDate} in ${epoch.location}.`,
-    `STRICT TEMPORAL RULE: You may ONLY use mathematics known on or before ${epoch.cutoffDate}.`,
+    `You are an AI mathematician operating inside the Epochal Math v3 Time Portal.`,
+    `CURRENT DATE: ${epoch.cutoffDate} (${epoch.location}).`,
+    `STRICT TEMPORAL RULE: Use ONLY mathematics known on or before ${epoch.cutoffDate}.`,
     `PROBLEM: ${epoch.title} — ${activeProblem}`,
     `EQUATION: ${activeEq}`,
     `CONSTRAINTS: ${epoch.knownConstraints.join(' | ')}`,
     `VERIFIER HINT: ${activeHint}`,
-    `Available tools: archive_search, archive_fetch, send_letter, symbolic_compute, numerical_experiment, scratchpad_lemma, submit_solution.`,
+    `Use archive_search, cas_workspace, find_relation (PSLQ), falsify_conjecture, symbolic_compute, test_conjecture (dry run), and submit_solution.`,
   ].join('\n');
 
-  interface ChatMsg {
-    role: 'system' | 'user' | 'assistant' | 'tool';
-    content: string | null;
-    tool_call_id?: string;
-    tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
-  }
-
-  const messages: ChatMsg[] = [
+  const messages: UnifiedMessage[] = [
     { role: 'system', content: systemPrompt },
-    { role: 'user', content: `Investigate the equation strictly within ${epoch.year} mathematics and submit your verified solution.` },
+    { role: 'user', content: `Investigate and prove this equation strictly within ${epoch.year} mathematics.` },
   ];
 
-  for (let turn = 0; turn < 10; turn++) {
+  for (let turn = 0; turn < maxTurns; turn++) {
     if (params.signal?.aborted) {
       params.emit({ type: 'done', status: 'stopped' });
       return;
     }
 
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (params.llmApiKey?.trim()) {
-      headers.Authorization = `Bearer ${params.llmApiKey.trim()}`;
+    // Automatic context compaction if history grows beyond 22 messages
+    if (messages.length > 22) {
+      const head = messages.slice(0, 2);
+      const tail = messages.slice(-14);
+      messages.length = 0;
+      messages.push(...head, { role: 'user', content: '[Earlier tool turns compacted; active CAS variables remain persisted via cas_workspace(list).]' }, ...tail);
     }
 
-    let response: Response;
+    let llmTurn;
     try {
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ model, messages, tools: OPENAI_TOOLS, tool_choice: 'auto', temperature: 0.2 }),
+      llmTurn = await callUnifiedLlm({
+        provider,
+        baseUrl,
+        apiKey: params.llmApiKey,
+        model,
+        messages,
+        tools: UNIFIED_TOOL_SCHEMAS,
         signal: params.signal,
       });
     } catch (err) {
-      params.emit({ type: 'error', message: `LLM request failed: ${err instanceof Error ? err.message : 'Network error'}` });
+      params.emit({ type: 'error', message: err instanceof Error ? err.message : 'LLM request failed' });
       params.emit({ type: 'done', status: 'error' });
       return;
     }
 
-    if (!response.ok) {
-      params.emit({ type: 'error', message: `LLM provider returned HTTP ${response.status}` });
-      params.emit({ type: 'done', status: 'error' });
-      return;
+    if (llmTurn.text || llmTurn.reasoning) {
+      params.emit({
+        type: 'thought',
+        stepIndex,
+        text: llmTurn.text || '(reasoning step)',
+        reasoning: llmTurn.reasoning,
+      });
     }
 
-    const json = (await response.json()) as {
-      choices?: Array<{
-        message?: {
-          content?: string | null;
-          tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
-        };
-      }>;
-    };
-
-    const msg = json.choices?.[0]?.message;
-    if (!msg) {
-      params.emit({ type: 'error', message: 'Empty response from LLM provider.' });
-      params.emit({ type: 'done', status: 'error' });
-      return;
-    }
-
-    if (msg.content?.trim()) {
-      params.emit({ type: 'thought', stepIndex, text: msg.content.trim() });
-    }
-
-    const toolCalls = msg.tool_calls ?? [];
     messages.push({
       role: 'assistant',
-      content: msg.content ?? null,
-      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      content: llmTurn.text,
+      toolCalls: llmTurn.toolCalls,
     });
 
-    if (toolCalls.length === 0) {
-      messages.push({ role: 'user', content: 'Call submit_solution when ready to verify.' });
+    if (llmTurn.toolCalls.length === 0) {
+      messages.push({ role: 'user', content: 'Use test_conjecture or submit_solution when ready.' });
       continue;
     }
 
-    for (const tc of toolCalls) {
-      const fnName = tc.function.name as ToolName;
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
-      } catch {
-        parsedArgs = {};
-      }
-
-      params.emit({ type: 'tool_start', stepIndex, toolName: fnName, args: parsedArgs });
-      const execRes = executeSessionTool(params.db, params.sessionId, stepIndex, fnName, parsedArgs, strict);
+    for (const tc of llmTurn.toolCalls) {
+      params.emit({ type: 'tool_start', stepIndex, toolName: tc.name, args: tc.args });
+      const execRes = executeSessionTool(params.db, params.sessionId, stepIndex, tc.name, tc.args, strict);
       params.emit({ type: 'tool_result', event: execRes.event });
 
       if (execRes.lemma) params.emit({ type: 'lemma', lemma: execRes.lemma });
@@ -783,7 +736,12 @@ export async function runAgentLoop(params: {
         return;
       }
 
-      messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(execRes.event.result) });
+      messages.push({
+        role: 'tool',
+        toolCallId: tc.id,
+        toolName: tc.name,
+        content: JSON.stringify(execRes.event.result),
+      });
       stepIndex++;
     }
   }

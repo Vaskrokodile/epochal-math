@@ -4,18 +4,16 @@ import type {
   EpochId,
   EpochPublic,
   LemmaNote,
+  LlmProviderKind,
   LockedVaultResponse,
   ProofDagNode,
   ReverseEngineerDossier,
   SessionRecord,
   ToolCallEvent,
+  TreeBranchSummary,
   VerificationResult,
 } from '@shared/types';
-import {
-  ArenaView,
-  CommandPalette,
-  CustomEpochModal,
-} from './components/ArenaAndCustomModal';
+import { ArenaView, CommandPalette, CustomEpochModal } from './components/ArenaAndCustomModal';
 import { EpochCatalog } from './components/EpochCatalog';
 import { Navbar, type TopView } from './components/Navbar';
 import { TimePortalWorkspace, type WorkspaceTab } from './components/TimePortalWorkspace';
@@ -28,15 +26,13 @@ import {
   fetchReverseEngineerVault,
   fetchSessionDetail,
   fetchSessions,
+  forkSessionAtStep,
   runRedTeamAuditApi,
   runSessionTool,
   streamAgentRun,
   submitSolution,
 } from './lib/api';
-import {
-  listCheckpointsFromIdb,
-  type SavedModelCheckpoint,
-} from './webgpu/checkpoint-store';
+import { listCheckpointsFromIdb, type SavedModelCheckpoint } from './webgpu/checkpoint-store';
 import { ComputeBackend, type GpuDeviceTelemetry } from './webgpu/gpu-context';
 
 function getNumericExperimentForEpoch(epochId: EpochId): Record<string, unknown> {
@@ -81,13 +77,17 @@ export function App() {
   const [activeSession, setActiveSession] = useState<SessionRecord | null>(null);
   const [toolCalls, setToolCalls] = useState<ToolCallEvent[]>([]);
   const [lemmas, setLemmas] = useState<LemmaNote[]>([]);
-  const [thoughts, setThoughts] = useState<Array<{ stepIndex: number; text: string }>>([]);
+  const [casVariables, setCasVariables] = useState<Record<string, { expression: string; numericValue: number | null }>>({});
+  const [branches, setBranches] = useState<TreeBranchSummary[]>([]);
+  const [thoughts, setThoughts] = useState<Array<{ stepIndex: number; text: string; reasoning?: string }>>([]);
   const [lastVerification, setLastVerification] = useState<VerificationResult | null>(null);
 
-  const [agentMode, setAgentMode] = useState<AgentMode>('chronos-local');
+  const [agentMode, setAgentMode] = useState<AgentMode>('tree-search');
+  const [providerKind, setProviderKind] = useState<LlmProviderKind>('openai');
   const [llmBaseUrl, setLlmBaseUrl] = useState('https://api.openai.com/v1');
   const [llmApiKey, setLlmApiKey] = useState('');
   const [llmModel, setLlmModel] = useState('gpt-4o-mini');
+  const [maxTurns, setMaxTurns] = useState(12);
   const [strictTemporalMode, setStrictTemporalMode] = useState(true);
   const [agentRunning, setAgentRunning] = useState(false);
   const [agentStatusText, setAgentStatusText] = useState('');
@@ -116,7 +116,6 @@ export function App() {
     void listCheckpointsFromIdb().then(setSavedCheckpoints);
   }, [refreshCatalog]);
 
-  // Global Ctrl+K / Cmd+K quick palette
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -156,6 +155,8 @@ export function App() {
         setActiveEpoch(detail.epoch);
         setToolCalls(detail.toolCalls);
         setLemmas(detail.lemmas);
+        setCasVariables(detail.casVariables ?? {});
+        setBranches([]);
         setLastVerification(detail.lastVerification);
         setThoughts([]);
         setAgentStatusText('');
@@ -182,6 +183,8 @@ export function App() {
       setActiveEpoch(created.epoch);
       setToolCalls([]);
       setLemmas([]);
+      setCasVariables({});
+      setBranches([]);
       setThoughts([]);
       setLastVerification(null);
       setAgentStatusText(
@@ -197,31 +200,64 @@ export function App() {
     }
   };
 
+  const handleForkAtStep = async (stepIndex: number) => {
+    if (!activeSession) return;
+    const forked = await forkSessionAtStep(activeSession.id, stepIndex);
+    setActiveSession(forked.session);
+    setActiveEpoch(forked.epoch);
+    setToolCalls(forked.toolCalls);
+    setLemmas(forked.lemmas);
+    setCasVariables(forked.casVariables ?? {});
+    setBranches([]);
+    setLastVerification(null);
+    setThoughts([]);
+    setAgentStatusText(`Forked new timeline from step ${stepIndex}.`);
+    await Promise.all([refreshCatalog(), loadVaultForSession(forked.session.id)]);
+  };
+
   const handleRunAgent = async () => {
     if (!activeSession || !activeEpoch || agentMode === 'webgpu-local') return;
     agentAbortRef.current?.abort();
     const controller = new AbortController();
     agentAbortRef.current = controller;
     setAgentRunning(true);
-    setAgentStatusText('Initializing temporal sandbox...');
+    setBranches([]);
+    setAgentStatusText('Initializing temporal discovery harness...');
 
     try {
       await streamAgentRun(
         activeSession.id,
         {
           mode: agentMode,
+          providerKind: agentMode === 'live-llm' ? providerKind : undefined,
           llmBaseUrl: agentMode === 'live-llm' ? llmBaseUrl : undefined,
           llmApiKey: agentMode === 'live-llm' ? llmApiKey : undefined,
           llmModel: agentMode === 'live-llm' ? llmModel : undefined,
+          maxTurns,
           strictTemporalMode,
         },
         (evt) => {
           if (evt.type === 'status') {
             setAgentStatusText(evt.message);
           } else if (evt.type === 'thought') {
-            setThoughts((prev) => [...prev, { stepIndex: evt.stepIndex, text: evt.text }]);
+            setThoughts((prev) => [...prev, { stepIndex: evt.stepIndex, text: evt.text, reasoning: evt.reasoning }]);
+          } else if (evt.type === 'branch_update') {
+            setBranches((prev) => {
+              const idx = prev.findIndex((b) => b.branchId === evt.branch.branchId);
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = evt.branch;
+                return copy;
+              }
+              return [...prev, evt.branch];
+            });
           } else if (evt.type === 'tool_result') {
             setToolCalls((prev) => [...prev, evt.event]);
+            if (evt.event.toolName === 'cas_workspace' && evt.event.result.variables) {
+              setCasVariables(
+                evt.event.result.variables as Record<string, { expression: string; numericValue: number | null }>,
+              );
+            }
           } else if (evt.type === 'lemma') {
             setLemmas((prev) => [...prev, evt.lemma]);
           } else if (evt.type === 'verification') {
@@ -233,13 +269,14 @@ export function App() {
           } else if (evt.type === 'error') {
             setErrorBanner(evt.message);
           } else if (evt.type === 'done') {
-            setAgentStatusText(`Agent run completed (${evt.status}).`);
+            setAgentStatusText(`Harness run completed (${evt.status}).`);
           }
         },
         controller.signal,
       );
       const detail = await fetchSessionDetail(activeSession.id);
       setActiveSession(detail.session);
+      setCasVariables(detail.casVariables ?? {});
       void refreshCatalog();
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -248,12 +285,6 @@ export function App() {
     } finally {
       setAgentRunning(false);
     }
-  };
-
-  const handleStopAgent = () => {
-    agentAbortRef.current?.abort();
-    setAgentRunning(false);
-    setAgentStatusText('Agent stopped.');
   };
 
   const handleManualSearch = async (query: string) => {
@@ -265,25 +296,23 @@ export function App() {
       documents?: Array<{ id: string; year: number; author: string; title: string; excerpt: string }>;
       blockedFutureHits?: Array<{ sentinelId: string; year: number; title: string; reason: string }>;
     };
-    return {
-      documents: resultObj.documents ?? [],
-      blockedFutureHits: resultObj.blockedFutureHits ?? [],
-    };
+    return { documents: resultObj.documents ?? [], blockedFutureHits: resultObj.blockedFutureHits ?? [] };
   };
 
   const handleSendPeerLetter = async (recipient: string, question: string) => {
-    if (!activeSession) {
-      return { recipient, year: 1700, reply: 'No active session.', temporalViolation: false };
-    }
+    if (!activeSession) return { recipient, year: 1700, reply: 'No active session.', temporalViolation: false };
     const res = await runSessionTool(activeSession.id, 'send_letter', { recipient, question });
     setToolCalls((prev) => [...prev, res.event]);
     setActiveSession(res.session);
-    return res.event.result as {
-      recipient: string;
-      year: number;
-      reply: string;
-      temporalViolation: boolean;
-    };
+    return res.event.result as { recipient: string; year: number; reply: string; temporalViolation: boolean };
+  };
+
+  const handleRunPslqProbe = async (val: number) => {
+    if (!activeSession) return {};
+    const res = await runSessionTool(activeSession.id, 'find_relation', { value: val, tolerance: 1e-6, maxCoeff: 16 });
+    setToolCalls((prev) => [...prev, res.event]);
+    setActiveSession(res.session);
+    return res.event.result;
   };
 
   const handleExportReplay = async () => {
@@ -300,19 +329,14 @@ export function App() {
 
   const handleManualExperiment = async () => {
     if (!activeSession || !activeEpoch) return;
-    const args = getNumericExperimentForEpoch(activeEpoch.id);
-    const res = await runSessionTool(activeSession.id, 'numerical_experiment', args);
+    const res = await runSessionTool(activeSession.id, 'numerical_experiment', getNumericExperimentForEpoch(activeEpoch.id));
     setToolCalls((prev) => [...prev, res.event]);
     setActiveSession(res.session);
   };
 
   const handleDirectSubmit = async (closedForm: string, proofSummary: string) => {
     if (!activeSession) return;
-    const res = await submitSolution(activeSession.id, {
-      closedForm,
-      proofSummary,
-      strictTemporalMode,
-    });
+    const res = await submitSolution(activeSession.id, { closedForm, proofSummary, strictTemporalMode });
     setLastVerification(res.verification);
     setActiveSession(res.session);
     if (res.session.unlocked) {
@@ -334,9 +358,7 @@ export function App() {
         <div className="mx-auto mt-4 max-w-[1440px] px-6">
           <div className="flex items-center justify-between rounded-md border border-danger/30 bg-danger/5 px-4 py-2.5 text-xs text-danger">
             <span>{errorBanner}</span>
-            <button type="button" onClick={() => setErrorBanner(null)} className="font-mono underline">
-              Dismiss
-            </button>
+            <button type="button" onClick={() => setErrorBanner(null)} className="font-mono underline">Dismiss</button>
           </div>
         </div>
       )}
@@ -360,6 +382,8 @@ export function App() {
           session={activeSession}
           toolCalls={toolCalls}
           lemmas={lemmas}
+          casVariables={casVariables}
+          branches={branches}
           thoughts={thoughts}
           lastVerification={lastVerification}
           activeTab={workspaceTab}
@@ -371,25 +395,35 @@ export function App() {
           agentStatusText={agentStatusText}
           agentMode={agentMode}
           onAgentModeChange={setAgentMode}
+          providerKind={providerKind}
+          onProviderKindChange={(p) => {
+            setProviderKind(p);
+            if (p === 'openai') { setLlmBaseUrl('https://api.openai.com/v1'); setLlmModel('gpt-4o-mini'); }
+            else if (p === 'anthropic') { setLlmBaseUrl('https://api.anthropic.com/v1'); setLlmModel('claude-3-7-sonnet-20250219'); }
+            else if (p === 'gemini') { setLlmBaseUrl('https://generativelanguage.googleapis.com/v1beta'); setLlmModel('gemini-2.5-flash'); }
+            else { setLlmBaseUrl('http://127.0.0.1:11434/v1'); setLlmModel('qwen2.5-math:1.5b'); }
+          }}
           llmBaseUrl={llmBaseUrl}
           onLlmBaseUrlChange={setLlmBaseUrl}
           llmApiKey={llmApiKey}
           onLlmApiKeyChange={setLlmApiKey}
           llmModel={llmModel}
           onLlmModelChange={setLlmModel}
+          maxTurns={maxTurns}
+          onMaxTurnsChange={setMaxTurns}
           strictTemporalMode={strictTemporalMode}
           onStrictTemporalModeChange={setStrictTemporalMode}
           onRunAgent={() => void handleRunAgent()}
-          onStopAgent={handleStopAgent}
+          onStopAgent={() => { agentAbortRef.current?.abort(); setAgentRunning(false); }}
           onRunManualSearch={handleManualSearch}
           onSendPeerLetter={handleSendPeerLetter}
+          onRunPslqProbe={handleRunPslqProbe}
+          onForkAtStep={handleForkAtStep}
           onRunRedTeamAudit={() => runRedTeamAuditApi(activeSession.id)}
           onExportReplay={handleExportReplay}
           onRunManualExperiment={handleManualExperiment}
           onDirectSubmit={handleDirectSubmit}
-          onCounterfactualAblate={(node: ProofDagNode) => {
-            void handleEnterEpoch(activeEpoch, [node.id]);
-          }}
+          onCounterfactualAblate={(node: ProofDagNode) => void handleEnterEpoch(activeEpoch, [node.id])}
           savedCheckpoints={savedCheckpoints}
           vaultLoading={vaultLoading}
           vaultLockedInfo={vaultLockedInfo}
@@ -411,11 +445,7 @@ export function App() {
       )}
 
       {activeView === 'arena' && (
-        <ArenaView
-          epochs={epochs}
-          sessions={sessions}
-          onResumeSession={(s) => void openSession(s.id)}
-        />
+        <ArenaView epochs={epochs} sessions={sessions} onResumeSession={(s) => void openSession(s.id)} />
       )}
 
       <CustomEpochModal

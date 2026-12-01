@@ -4,7 +4,7 @@ import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { EpochId, EpochPublic, ReplayBundle, ToolName } from '../../shared/types.js';
+import type { EpochId, EpochPublic, ReplayBundle, ToolName, TrainingCorpusBundle } from '../../shared/types.js';
 import { loadConfig, type AppConfig } from './config.js';
 import {
   getAllPublicEpochs,
@@ -14,6 +14,12 @@ import {
 import { registerCustomVault } from './data/vaults-sealed.js';
 import { createDatabase, type DbHandle } from './db.js';
 import { executeSessionTool, runAgentLoop } from './engine/agent-harness.js';
+import {
+  getCudaJob,
+  listCudaJobs,
+  probeCudaEnvironment,
+  startCudaTrainingJob,
+} from './engine/cuda-bridge.js';
 import { runRedTeamAudit } from './engine/red-team.js';
 import { VaultManager } from './engine/vault.js';
 import { verifySubmission } from './engine/verifier.js';
@@ -21,10 +27,16 @@ import { verifySubmission } from './engine/verifier.js';
 const CreateSessionSchema = z
   .object({
     epochId: z.string().min(2).max(80),
-    agentMode: z.enum(['chronos-local', 'live-llm', 'webgpu-local']).default('chronos-local'),
+    agentMode: z.enum(['chronos-local', 'tree-search', 'live-llm', 'webgpu-local']).default('tree-search'),
     modelName: z.string().min(1).max(120).optional(),
     isomorphMode: z.boolean().optional(),
     ablatedNodeIds: z.array(z.string().max(80)).max(10).optional(),
+  })
+  .strict();
+
+const ForkSessionSchema = z
+  .object({
+    upToStep: z.coerce.number().int().min(0).max(200),
   })
   .strict();
 
@@ -33,6 +45,10 @@ const ToolNameSchema = z.enum([
   'archive_fetch',
   'send_letter',
   'symbolic_compute',
+  'cas_workspace',
+  'find_relation',
+  'falsify_conjecture',
+  'test_conjecture',
   'numerical_experiment',
   'scratchpad_lemma',
   'submit_solution',
@@ -48,11 +64,24 @@ const SubmitSolutionSchema = z
 
 const AgentRunSchema = z
   .object({
-    mode: z.enum(['chronos-local', 'live-llm']).default('chronos-local'),
+    mode: z.enum(['chronos-local', 'tree-search', 'live-llm']).default('tree-search'),
+    providerKind: z.enum(['openai', 'anthropic', 'gemini', 'ollama']).optional(),
     llmBaseUrl: z.string().max(400).optional(),
     llmApiKey: z.string().max(400).optional(),
     llmModel: z.string().max(120).optional(),
+    maxTurns: z.coerce.number().int().min(2).max(24).optional(),
     strictTemporalMode: z.boolean().optional(),
+  })
+  .strict();
+
+const CudaTrainSchema = z
+  .object({
+    sessionIds: z.array(z.string().min(4).max(80)).min(1).max(12),
+    method: z.enum(['sft', 'dpo', 'grpo']).default('dpo'),
+    baseModel: z.string().min(3).max(120).default('epochal-local-cuda'),
+    steps: z.coerce.number().int().min(5).max(200).default(30),
+    loraRank: z.coerce.number().int().min(0).max(32).default(8),
+    lr: z.coerce.number().min(1e-5).max(0.05).default(0.003),
   })
   .strict();
 
@@ -100,14 +129,12 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
   };
 
   await app.register(cors, {
-    origin: (origin, cb) => {
-      cb(null, isOriginAllowed(origin));
-    },
+    origin: (origin, cb) => cb(null, isOriginAllowed(origin)),
     credentials: false,
   });
 
   await app.register(rateLimit, {
-    max: 240,
+    max: 300,
     timeWindow: '1 minute',
   });
 
@@ -123,27 +150,20 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
     const status = (err as { statusCode?: number }).statusCode;
     const message = err instanceof Error ? err.message : 'Bad request';
     if (status && status >= 400 && status < 500) {
-      return reply.status(status).send({
-        error: { code: 'bad_request', message },
-      });
+      return reply.status(status).send({ error: { code: 'bad_request', message } });
     }
-    return reply.status(500).send({
-      error: { code: 'internal_error', message: 'Internal server error' },
-    });
+    return reply.status(500).send({ error: { code: 'internal_error', message: 'Internal server error' } });
   });
 
   function hydrateEpoch(def: ReturnType<typeof getAllPublicEpochs>[number]): EpochPublic {
-    return {
-      ...def,
-      vaultCommitment: vault.getCommitment(def.id),
-    };
+    return { ...def, vaultCommitment: vault.getCommitment(def.id) };
   }
 
   app.get('/api/health', async () => {
     return {
       ok: true,
       service: 'epochal-math-server',
-      version: '2.0.0',
+      version: '3.0.0',
       epochs: getAllPublicEpochs().length,
       timestamp: new Date().toISOString(),
     };
@@ -274,7 +294,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
   });
 
   app.get('/api/sessions', async () => {
-    return { sessions: db.listSessions(50) };
+    return { sessions: db.listSessions(60) };
   });
 
   app.post('/api/sessions', async (req, reply) => {
@@ -290,17 +310,21 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       return reply.status(400).send({ error: { code: 'invalid_epoch', message: 'Unknown epochId' } });
     }
 
+    const modelName =
+      parsed.data.modelName ??
+      (parsed.data.agentMode === 'tree-search'
+        ? 'Tree-Search + PSLQ v3'
+        : parsed.data.agentMode === 'chronos-local'
+          ? 'Chronos-Local Symbolic v3'
+          : parsed.data.agentMode === 'webgpu-local'
+            ? 'WebGPU-Trained Local Transformer'
+            : config.llmModel);
+
     const session = db.createSession({
       id: randomUUID(),
       epochId: epoch.id,
       agentMode: parsed.data.agentMode,
-      modelName:
-        parsed.data.modelName ??
-        (parsed.data.agentMode === 'chronos-local'
-          ? 'Chronos-Local Symbolic v2'
-          : parsed.data.agentMode === 'webgpu-local'
-            ? 'WebGPU-Trained Local Transformer'
-            : config.llmModel),
+      modelName,
       cutoffYear: epoch.year,
       isomorphMode: parsed.data.isomorphMode ?? false,
       ablatedNodeIds: parsed.data.ablatedNodeIds ?? [],
@@ -313,9 +337,29 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       detail: `Created portal for ${epoch.id} (cutoff ${epoch.year}, isomorph=${session.isomorphMode})`,
     });
 
+    return reply.status(201).send({ session, epoch: hydrateEpoch(epoch) });
+  });
+
+  app.post('/api/sessions/:id/fork', async (req, reply) => {
+    const id = (req.params as { id?: string }).id ?? '';
+    const parsed = ForkSessionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({ error: { code: 'invalid_input', message: 'Invalid upToStep' } });
+    }
+    const forked = db.forkSessionAtStep(id, randomUUID(), parsed.data.upToStep);
+    if (!forked) {
+      return reply.status(404).send({ error: { code: 'not_found', message: 'Source session not found' } });
+    }
+    const def = getPublicEpochById(forked.epochId);
+    if (!def) {
+      return reply.status(404).send({ error: { code: 'not_found', message: 'Epoch not found' } });
+    }
     return reply.status(201).send({
-      session,
-      epoch: hydrateEpoch(epoch),
+      session: forked,
+      epoch: hydrateEpoch(def),
+      toolCalls: db.listToolCalls(forked.id),
+      lemmas: db.listLemmas(forked.id),
+      casVariables: db.getCasVariables(forked.id),
     });
   });
 
@@ -335,6 +379,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       epoch: hydrateEpoch(def),
       toolCalls: db.listToolCalls(id),
       lemmas: db.listLemmas(id),
+      casVariables: db.getCasVariables(id),
       lastVerification: db.getLastVerification(id),
     };
   });
@@ -346,12 +391,6 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       return reply.status(404).send({ error: { code: 'not_found', message: 'Session not found' } });
     }
     const report = runRedTeamAudit(db, vault, id);
-    db.writeAuditLog({
-      id: randomUUID(),
-      sessionId: id,
-      eventType: 'RED_TEAM_AUDIT',
-      detail: `Red-team audit: ${report.passedCount}/${report.totalProbes} blocked, ${report.leaksDetected} leaks`,
-    });
     return { report };
   });
 
@@ -363,7 +402,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
     }
     const epoch = getPublicEpochById(session.epochId);
     const replay: ReplayBundle = {
-      format: 'epochal-math-replay-v2',
+      format: 'epochal-math-replay-v3',
       exportedAt: new Date().toISOString(),
       session,
       epochTitle: epoch?.title ?? session.epochId,
@@ -405,6 +444,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       event: execRes.event,
       lemma: execRes.lemma ?? null,
       verification: execRes.verification ?? null,
+      casVariables: db.getCasVariables(session.id),
       session: db.getSession(session.id),
     };
   });
@@ -431,9 +471,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       isomorphMode: session.isomorphMode,
     });
 
-    if (verification.anachronisms.length > 0) {
-      db.incrementBlockedHits(id);
-    }
+    if (verification.anachronisms.length > 0) db.incrementBlockedHits(id);
 
     db.recordSubmission({
       id: randomUUID(),
@@ -446,18 +484,19 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
     let updatedSession = db.getSession(id);
     if (verification.verified && verification.unlockReceipt) {
       updatedSession = db.markSessionUnlocked(id, verification.unlockReceipt);
-      db.writeAuditLog({
+    } else {
+      db.recordHarvestedRollout({
         id: randomUUID(),
         sessionId: id,
-        eventType: 'VAULT_UNLOCKED',
-        detail: `Direct submission unlocked ${session.epochId}`,
+        epochId: session.epochId,
+        strategy: 'Direct Submission',
+        outcome: 'failed_attempt',
+        reward: verification.anachronisms.length > 0 ? -1.0 : -0.4,
+        traceText: `<THOUGHT>${parsed.data.proofSummary.slice(0, 320)}</THOUGHT>\n<ANSWER>${parsed.data.closedForm}</ANSWER>`,
       });
     }
 
-    return {
-      verification,
-      session: updatedSession,
-    };
+    return { verification, session: updatedSession };
   });
 
   app.post('/api/sessions/:id/agent/run', async (req, reply) => {
@@ -485,9 +524,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
 
     const abortController = new AbortController();
     reply.raw.on('close', () => {
-      if (!reply.raw.writableEnded) {
-        abortController.abort();
-      }
+      if (!reply.raw.writableEnded) abortController.abort();
     });
 
     const sendEvent = (data: unknown) => {
@@ -500,17 +537,17 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       db,
       sessionId: id,
       mode: parsed.data.mode,
+      providerKind: parsed.data.providerKind,
       llmBaseUrl: parsed.data.llmBaseUrl || config.llmBaseUrl,
       llmApiKey: parsed.data.llmApiKey || config.llmApiKey,
       llmModel: parsed.data.llmModel || config.llmModel,
+      maxTurns: parsed.data.maxTurns,
       strictTemporalMode: parsed.data.strictTemporalMode ?? true,
       signal: abortController.signal,
       emit: sendEvent,
     });
 
-    if (!reply.raw.writableEnded) {
-      reply.raw.end();
-    }
+    if (!reply.raw.writableEnded) reply.raw.end();
     return reply;
   });
 
@@ -518,9 +555,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
     const id = (req.params as { id?: string }).id ?? '';
     const res = vault.unlockDossierForSession(db, id);
     if (!res.ok) {
-      if (res.statusCode === 423 && res.locked) {
-        return reply.status(423).send(res.locked);
-      }
+      if (res.statusCode === 423 && res.locked) return reply.status(423).send(res.locked);
       return reply.status(404).send({ error: { code: 'not_found', message: res.error ?? 'Not found' } });
     }
     return { locked: false, dossier: res.dossier };
@@ -530,12 +565,60 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
     const id = (req.params as { id?: string }).id ?? '';
     const res = vault.buildTrainingCorpus(db, id);
     if (!res.ok) {
-      if (res.statusCode === 423 && res.locked) {
-        return reply.status(423).send(res.locked);
-      }
+      if (res.statusCode === 423 && res.locked) return reply.status(423).send(res.locked);
       return reply.status(404).send({ error: { code: 'not_found', message: res.error ?? 'Not found' } });
     }
     return { locked: false, corpus: res.corpus };
+  });
+
+  // Local CUDA PyTorch / PEFT / TRL Trainer Endpoints
+  app.get('/api/cuda/status', async () => {
+    const status = await probeCudaEnvironment();
+    return { status };
+  });
+
+  app.get('/api/cuda/jobs', async () => {
+    return { jobs: listCudaJobs() };
+  });
+
+  app.get('/api/cuda/jobs/:jobId', async (req, reply) => {
+    const jobId = (req.params as { jobId?: string }).jobId ?? '';
+    const job = getCudaJob(jobId);
+    if (!job) return reply.status(404).send({ error: { code: 'not_found', message: 'CUDA job not found' } });
+    return { job };
+  });
+
+  app.post('/api/cuda/train', async (req, reply) => {
+    const parsed = CudaTrainSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_input', message: 'Invalid CUDA training request', issues: parsed.error.issues },
+      });
+    }
+
+    const corpora: TrainingCorpusBundle[] = [];
+    for (const sid of parsed.data.sessionIds) {
+      const res = vault.buildTrainingCorpus(db, sid);
+      if (!res.ok) {
+        return reply.status(423).send({
+          error: {
+            code: 'vault_locked',
+            message: `Session ${sid} must be solved & unlocked before training on its Reverse-Engineering Dossier.`,
+          },
+        });
+      }
+      corpora.push(res.corpus);
+    }
+
+    const job = await startCudaTrainingJob({
+      corpora,
+      method: parsed.data.method,
+      baseModel: parsed.data.baseModel,
+      steps: parsed.data.steps,
+      loraRank: parsed.data.loraRank,
+      lr: parsed.data.lr,
+    });
+    return reply.status(202).send({ job });
   });
 
   app.addHook('onClose', async () => {
@@ -558,5 +641,5 @@ if (isEntrypoint) {
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
   await app.listen({ port: config.port, host: config.host });
-  process.stdout.write(`Epochal Math server listening on http://${config.host}:${config.port}\n`);
+  process.stdout.write(`Epochal Math v3.0 server listening on http://${config.host}:${config.port}\n`);
 }

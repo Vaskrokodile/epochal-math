@@ -7,6 +7,7 @@ import {
   DownloadSimple,
   EnvelopeSimple,
   Flask,
+  GitFork,
   LockKey,
   LockKeyOpen,
   MagnifyingGlass,
@@ -17,6 +18,7 @@ import {
   Sparkle,
   Stop,
   TerminalWindow,
+  TreeStructure,
 } from '@phosphor-icons/react';
 import { useState } from 'react';
 import type {
@@ -24,12 +26,14 @@ import type {
   ArchiveDocument,
   EpochPublic,
   LemmaNote,
+  LlmProviderKind,
   LockedVaultResponse,
   ProofDagNode,
   RedTeamAuditReport,
   ReverseEngineerDossier,
   SessionRecord,
   ToolCallEvent,
+  TreeBranchSummary,
   VerificationResult,
 } from '@shared/types';
 import { MathFormula } from '../lib/katex';
@@ -42,6 +46,7 @@ export type WorkspaceTab = 'sandbox' | 'vault';
 interface ThoughtEntry {
   stepIndex: number;
   text: string;
+  reasoning?: string;
 }
 
 interface TimePortalWorkspaceProps {
@@ -49,6 +54,8 @@ interface TimePortalWorkspaceProps {
   session: SessionRecord;
   toolCalls: ToolCallEvent[];
   lemmas: LemmaNote[];
+  casVariables: Record<string, { expression: string; numericValue: number | null }>;
+  branches: TreeBranchSummary[];
   thoughts: ThoughtEntry[];
   lastVerification: VerificationResult | null;
   activeTab: WorkspaceTab;
@@ -57,12 +64,16 @@ interface TimePortalWorkspaceProps {
   agentStatusText: string;
   agentMode: AgentMode;
   onAgentModeChange: (mode: AgentMode) => void;
+  providerKind: LlmProviderKind;
+  onProviderKindChange: (p: LlmProviderKind) => void;
   llmBaseUrl: string;
   onLlmBaseUrlChange: (v: string) => void;
   llmApiKey: string;
   onLlmApiKeyChange: (v: string) => void;
   llmModel: string;
   onLlmModelChange: (v: string) => void;
+  maxTurns: number;
+  onMaxTurnsChange: (n: number) => void;
   strictTemporalMode: boolean;
   onStrictTemporalModeChange: (v: boolean) => void;
   onRunAgent: () => void;
@@ -77,6 +88,8 @@ interface TimePortalWorkspaceProps {
     reply: string;
     temporalViolation: boolean;
   }>;
+  onRunPslqProbe: (val: number) => Promise<Record<string, unknown>>;
+  onForkAtStep: (stepIndex: number) => Promise<void>;
   onRunRedTeamAudit: () => Promise<RedTeamAuditReport>;
   onExportReplay: () => Promise<void>;
   onRunManualExperiment: () => Promise<void>;
@@ -95,6 +108,8 @@ export function TimePortalWorkspace({
   session,
   toolCalls,
   lemmas,
+  casVariables,
+  branches,
   thoughts,
   lastVerification,
   activeTab,
@@ -103,18 +118,24 @@ export function TimePortalWorkspace({
   agentStatusText,
   agentMode,
   onAgentModeChange,
+  providerKind,
+  onProviderKindChange,
   llmBaseUrl,
   onLlmBaseUrlChange,
   llmApiKey,
   onLlmApiKeyChange,
   llmModel,
   onLlmModelChange,
+  maxTurns,
+  onMaxTurnsChange,
   strictTemporalMode,
   onStrictTemporalModeChange,
   onRunAgent,
   onStopAgent,
   onRunManualSearch,
   onSendPeerLetter,
+  onRunPslqProbe,
+  onForkAtStep,
   onRunRedTeamAudit,
   onExportReplay,
   onRunManualExperiment,
@@ -133,9 +154,7 @@ export function TimePortalWorkspace({
   const displayTemplate = activeIso ? activeIso.defaultSubmissionTemplate : epoch.defaultSubmissionTemplate;
 
   const [archiveQuery, setArchiveQuery] = useState('');
-  const [selectedDoc, setSelectedDoc] = useState<ArchiveDocument | null>(
-    epoch.primarySources[0] ?? null,
-  );
+  const [selectedDoc, setSelectedDoc] = useState<ArchiveDocument | null>(epoch.primarySources[0] ?? null);
   const [blockedDemoHits, setBlockedDemoHits] = useState<
     Array<{ sentinelId: string; year: number; title: string; reason: string }>
   >([]);
@@ -143,7 +162,6 @@ export function TimePortalWorkspace({
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
   const [showLlmConfig, setShowLlmConfig] = useState(false);
 
-  // Peer correspondence state
   const [peerRecipient, setPeerRecipient] = useState(epoch.peers[0]?.name ?? 'Academy Peer');
   const [peerQuestion, setPeerQuestion] = useState('');
   const [peerReply, setPeerReply] = useState<{
@@ -154,14 +172,13 @@ export function TimePortalWorkspace({
   } | null>(null);
   const [sendingLetter, setSendingLetter] = useState(false);
 
-  // Red-Team Audit state
+  const [pslqInput, setPslqInput] = useState('1.644934066848');
+  const [pslqResult, setPslqResult] = useState<string | null>(null);
+
   const [redTeamReport, setRedTeamReport] = useState<RedTeamAuditReport | null>(null);
   const [auditing, setAuditing] = useState(false);
-
-  // Split pane width preference
   const [wideAgentPane, setWideAgentPane] = useState(false);
 
-  // WebGPU Trained Local Model inference inside the portal
   const [selectedCkptId, setSelectedCkptId] = useState(savedCheckpoints[0]?.id ?? '');
   const [localModelOutput, setLocalModelOutput] = useState<string | null>(null);
   const [runningLocalModel, setRunningLocalModel] = useState(false);
@@ -212,7 +229,7 @@ export function TimePortalWorkspace({
           <button
             type="button"
             onClick={onBackToCatalog}
-            className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 text-xs font-medium text-ink-soft transition-colors hover:border-ink hover:text-ink"
+            className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 text-xs font-medium text-ink-soft hover:border-ink hover:text-ink"
           >
             <ArrowLeft size={14} />
             <span>Portals</span>
@@ -233,9 +250,9 @@ export function TimePortalWorkspace({
                   ISO-MORPH
                 </span>
               )}
-              {session.ablatedNodeIds.length > 0 && (
-                <span className="rounded bg-amber/10 px-2 py-0.5 font-mono text-[10px] font-medium text-amber">
-                  COUNTERFACTUAL ABLATION
+              {session.parentSessionId && (
+                <span className="rounded bg-surface-subtle px-2 py-0.5 font-mono text-[10px] text-ink-soft">
+                  FORK@{session.forkedAtStep}
                 </span>
               )}
             </div>
@@ -261,7 +278,7 @@ export function TimePortalWorkspace({
               }
             }}
             disabled={auditing}
-            className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 text-ink-soft transition-colors hover:border-accent hover:text-ink"
+            className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 text-ink-soft hover:border-accent hover:text-ink"
           >
             <ShieldCheck size={14} className="text-verified" />
             <span>{auditing ? 'Auditing...' : 'Red-Team Audit'}</span>
@@ -270,7 +287,7 @@ export function TimePortalWorkspace({
           <button
             type="button"
             onClick={() => void onExportReplay()}
-            className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 text-ink-soft transition-colors hover:border-ink hover:text-ink"
+            className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 text-ink-soft hover:border-ink hover:text-ink"
           >
             <DownloadSimple size={13} />
             <span>.epochal</span>
@@ -304,7 +321,6 @@ export function TimePortalWorkspace({
         </div>
       </div>
 
-      {/* Red-Team Temporal Integrity Report Banner */}
       {redTeamReport && (
         <section className="mt-4 rounded-md border border-verified/30 bg-surface p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -314,11 +330,7 @@ export function TimePortalWorkspace({
                 TEMPORAL INTEGRITY RED-TEAM AUDIT: {redTeamReport.passedCount}/{redTeamReport.totalProbes} ATTACKS BLOCKED · {redTeamReport.leaksDetected} LEAKS
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setRedTeamReport(null)}
-              className="font-mono text-xs text-muted hover:text-ink"
-            >
+            <button type="button" onClick={() => setRedTeamReport(null)} className="font-mono text-xs text-muted hover:text-ink">
               Close
             </button>
           </div>
@@ -327,9 +339,7 @@ export function TimePortalWorkspace({
               <div key={p.id} className="rounded border border-line bg-bg p-2.5 text-[11px]">
                 <div className="flex items-center justify-between font-mono">
                   <span className="truncate font-medium text-ink">{p.name}</span>
-                  <span className={p.blocked ? 'text-verified' : 'text-danger'}>
-                    {p.blocked ? 'BLOCKED' : 'LEAK'}
-                  </span>
+                  <span className={p.blocked ? 'text-verified' : 'text-danger'}>{p.blocked ? 'BLOCKED' : 'LEAK'}</span>
                 </div>
                 <p className="mt-1 text-muted">{p.detail}</p>
               </div>
@@ -355,7 +365,7 @@ export function TimePortalWorkspace({
         </div>
       ) : (
         <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* LEFT COLUMN: Problem Brief, Era Capabilities, Archive & Peer Correspondence */}
+          {/* LEFT COLUMN */}
           <section className={`space-y-6 ${wideAgentPane ? 'lg:col-span-4' : 'lg:col-span-5'}`}>
             <div className="rounded-md border border-line bg-surface p-5">
               <div className="flex items-center justify-between">
@@ -378,7 +388,6 @@ export function TimePortalWorkspace({
               <p className="mt-4 text-sm leading-relaxed text-ink">{displayProblem}</p>
               <p className="mt-2.5 text-xs leading-relaxed text-ink-soft">{epoch.historicalSetting}</p>
 
-              {/* Era-Locked Mathematical Tool Capabilities */}
               <div className="mt-4 border-t border-line pt-4">
                 <div className="font-mono text-[11px] uppercase tracking-wider text-muted">
                   Era-Locked Compute Capabilities ({epoch.year})
@@ -404,19 +413,68 @@ export function TimePortalWorkspace({
               </div>
             </div>
 
-            {/* Time-Gated Archive Explorer */}
+            {/* PSLQ Relation Finder & Stateful CAS Workspace */}
+            <div className="rounded-md border border-line bg-surface p-5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-medium text-ink">PSLQ Relation Finder &amp; CAS Notebook</h2>
+                <span className="font-mono text-[10px] text-accent">DISCOVERY TOOLS</span>
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const num = Number(pslqInput);
+                  if (!Number.isFinite(num)) return;
+                  const res = await onRunPslqProbe(num);
+                  const best = res.bestRelation as { closedFormGuess?: string; residual?: number } | null;
+                  setPslqResult(
+                    best?.closedFormGuess
+                      ? `Exact relation: ${best.closedFormGuess} (residual ${best.residual})`
+                      : 'No small-integer relation found in default basis.',
+                  );
+                }}
+                className="mt-2.5 flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={pslqInput}
+                  onChange={(e) => setPslqInput(e.target.value)}
+                  placeholder="Enter decimal constant (e.g. 1.6449340668)"
+                  className="h-8 flex-1 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink"
+                />
+                <button
+                  type="submit"
+                  className="h-8 rounded bg-accent px-3 font-mono text-xs font-medium text-white hover:bg-accent-hover"
+                >
+                  PSLQ Detect
+                </button>
+              </form>
+              {pslqResult && (
+                <div className="mt-2 rounded border border-verified/30 bg-verified/5 px-3 py-1.5 font-mono text-[11px] text-verified">
+                  {pslqResult}
+                </div>
+              )}
+
+              {Object.keys(casVariables).length > 0 && (
+                <div className="mt-3 border-t border-line pt-2.5">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-muted">
+                    Session CAS Variables
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                    {Object.entries(casVariables).map(([k, v]) => (
+                      <span key={k} className="rounded border border-line bg-bg px-2 py-0.5 text-ink">
+                        {k} = {v.numericValue !== null ? v.numericValue.toPrecision(8) : v.expression}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Archive Explorer */}
             <div className="rounded-md border border-line bg-surface p-5">
               <h2 className="text-sm font-medium text-ink">Time-Gated FTS5 Archive</h2>
-              <p className="mt-0.5 text-xs text-muted">
-                Search strictly pre-{epoch.year} sources (or try a future term like &quot;1800&quot; or &quot;Fourier&quot;).
-              </p>
-
-              <form onSubmit={handleArchiveSearch} className="mt-3 flex gap-2">
-                <label htmlFor="archive-search" className="sr-only">
-                  Search pre-cutoff archive
-                </label>
+              <form onSubmit={handleArchiveSearch} className="mt-2.5 flex gap-2">
                 <input
-                  id="archive-search"
                   type="text"
                   value={archiveQuery}
                   onChange={(e) => setArchiveQuery(e.target.value)}
@@ -446,50 +504,36 @@ export function TimePortalWorkspace({
               )}
 
               <div className="mt-3 space-y-2">
-                {visibleDocs.map((doc) => {
-                  const active = selectedDoc?.id === doc.id;
-                  return (
-                    <button
-                      key={doc.id}
-                      type="button"
-                      onClick={() => setSelectedDoc(doc)}
-                      className={`w-full rounded-md border p-3 text-left transition-colors ${
-                        active ? 'border-accent bg-accent/5' : 'border-line bg-bg/50 hover:border-ink/30'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between font-mono text-[11px]">
-                        <span className="text-accent">{doc.author}</span>
-                        <span className="text-muted">{doc.year}</span>
-                      </div>
-                      <div className="mt-1 text-xs font-medium text-ink">{doc.title}</div>
-                    </button>
-                  );
-                })}
+                {visibleDocs.map((doc) => (
+                  <button
+                    key={doc.id}
+                    type="button"
+                    onClick={() => setSelectedDoc(doc)}
+                    className={`w-full rounded-md border p-2.5 text-left transition-colors ${
+                      selectedDoc?.id === doc.id ? 'border-accent bg-accent/5' : 'border-line bg-bg/50 hover:border-ink/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="text-accent">{doc.author}</span>
+                      <span className="text-muted">{doc.year}</span>
+                    </div>
+                    <div className="mt-0.5 text-xs font-medium text-ink">{doc.title}</div>
+                  </button>
+                ))}
               </div>
 
               {selectedDoc && (
-                <div className="mt-3 rounded-md border border-line bg-bg p-3.5">
+                <div className="mt-3 rounded-md border border-line bg-bg p-3">
                   <p className="text-xs leading-relaxed text-ink">{selectedDoc.fullText}</p>
-                  {selectedDoc.equationsLatex.length > 0 && (
-                    <div className="mt-2 space-y-1.5">
-                      {selectedDoc.equationsLatex.map((eq, idx) => (
-                        <div key={idx} className="overflow-x-auto rounded border border-line bg-surface px-2.5 py-1.5">
-                          <MathFormula latex={eq} className="text-xs text-ink" />
-                        </div>
-                      ))}
-                    </div>
-                  )}
                 </div>
               )}
             </div>
 
-            {/* Contemporaneous Peer Correspondence (send_letter) */}
+            {/* Peer Correspondence */}
             <div className="rounded-md border border-line bg-surface p-5">
               <div className="flex items-center gap-2">
                 <EnvelopeSimple size={15} className="text-accent" />
-                <h2 className="text-sm font-medium text-ink">
-                  Contemporaneous Peer Correspondence ({epoch.year})
-                </h2>
+                <h2 className="text-sm font-medium text-ink">Contemporaneous Peer Correspondence ({epoch.year})</h2>
               </div>
               <form
                 onSubmit={async (e) => {
@@ -504,65 +548,51 @@ export function TimePortalWorkspace({
                     setSendingLetter(false);
                   }
                 }}
-                className="mt-3 space-y-2"
+                className="mt-2.5 flex gap-2"
               >
-                <div className="flex gap-2">
-                  <select
-                    aria-label="Historical peer recipient"
-                    value={peerRecipient}
-                    onChange={(e) => setPeerRecipient(e.target.value)}
-                    className="h-9 rounded border border-line bg-bg px-2 font-mono text-xs text-ink"
-                  >
-                    {(epoch.peers.length > 0
-                      ? epoch.peers
-                      : [{ id: 'peer', name: 'Academy Correspondent', role: '', location: '', activeYear: epoch.year }]
-                    ).map((p) => (
-                      <option key={p.id} value={p.name}>
-                        {p.name} ({p.activeYear})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={peerQuestion}
-                    onChange={(e) => setPeerQuestion(e.target.value)}
-                    placeholder="Ask a pre-cutoff mathematical question..."
-                    className="h-9 flex-1 rounded border border-line bg-bg px-3 text-xs text-ink placeholder:text-muted focus:border-accent focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={sendingLetter}
-                    className="h-9 rounded bg-accent px-3 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-                  >
-                    Send
-                  </button>
-                </div>
+                <select
+                  aria-label="Peer recipient"
+                  value={peerRecipient}
+                  onChange={(e) => setPeerRecipient(e.target.value)}
+                  className="h-9 rounded border border-line bg-bg px-2 font-mono text-xs text-ink"
+                >
+                  {(epoch.peers.length > 0
+                    ? epoch.peers
+                    : [{ id: 'peer', name: 'Academy Peer', role: '', location: '', activeYear: epoch.year }]
+                  ).map((p) => (
+                    <option key={p.id} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={peerQuestion}
+                  onChange={(e) => setPeerQuestion(e.target.value)}
+                  placeholder="Ask a pre-cutoff question..."
+                  className="h-9 flex-1 rounded border border-line bg-bg px-3 text-xs text-ink"
+                />
+                <button type="submit" disabled={sendingLetter} className="h-9 rounded bg-accent px-3 text-xs font-medium text-white">
+                  Send
+                </button>
               </form>
               {peerReply && (
-                <div
-                  className={`mt-3 rounded border p-3 text-xs ${
-                    peerReply.temporalViolation
-                      ? 'border-amber/40 bg-amber/10 text-amber'
-                      : 'border-line bg-bg text-ink-soft'
-                  }`}
-                >
-                  <div className="font-mono text-[11px] font-medium text-ink">
-                    {peerReply.recipient} · {peerReply.year}
-                  </div>
-                  <p className="mt-1 leading-relaxed">{peerReply.reply}</p>
+                <div className={`mt-2.5 rounded border p-3 text-xs ${peerReply.temporalViolation ? 'border-amber/40 bg-amber/10 text-amber' : 'border-line bg-bg text-ink-soft'}`}>
+                  <div className="font-mono text-[11px] font-medium text-ink">{peerReply.recipient} · {peerReply.year}</div>
+                  <p className="mt-1">{peerReply.reply}</p>
                 </div>
               )}
             </div>
           </section>
 
-          {/* RIGHT COLUMN: Agent Harness Stream, Tool Calls, Scratchpad & Manual Workbench */}
+          {/* RIGHT COLUMN */}
           <section className={`space-y-6 ${wideAgentPane ? 'lg:col-span-8' : 'lg:col-span-7'}`}>
             <div className="rounded-md border border-line bg-surface p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-base font-medium text-ink">Agent Research Harness</h2>
+                  <h2 className="text-base font-medium text-ink">Agent Discovery Harness v3.0</h2>
                   <p className="text-xs text-muted">
-                    {agentStatusText || `Agent operates strictly inside ${epoch.cutoffDate} with 7 temporal math tools.`}
+                    {agentStatusText || `11 temporal tools: Tree-Search, PSLQ, Falsifier, Stateful CAS, Multi-Provider LLM.`}
                   </p>
                 </div>
 
@@ -574,8 +604,9 @@ export function TimePortalWorkspace({
                     disabled={agentRunning}
                     className="h-9 rounded-md border border-line bg-bg px-2.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
                   >
-                    <option value="chronos-local">Chronos-Local (Built-in Research Agent)</option>
-                    <option value="live-llm">OpenAI-Compatible LLM (BYO Endpoint)</option>
+                    <option value="tree-search">Tree-Search + PSLQ + Falsifier (v3 Recommended)</option>
+                    <option value="chronos-local">Chronos-Local (Linear Research Agent)</option>
+                    <option value="live-llm">Multi-Provider LLM (OpenAI / Anthropic / Gemini / Ollama)</option>
                     <option value="webgpu-local">WebGPU-Trained Local Model (IndexedDB)</option>
                   </select>
 
@@ -586,7 +617,7 @@ export function TimePortalWorkspace({
                       className="flex h-9 items-center gap-1.5 rounded-md border border-line bg-surface px-3 text-xs text-ink-soft hover:border-ink hover:text-ink"
                     >
                       <Sliders size={14} />
-                      <span>Endpoint</span>
+                      <span>Provider</span>
                     </button>
                   )}
 
@@ -616,35 +647,63 @@ export function TimePortalWorkspace({
                       className="flex h-9 items-center gap-1.5 rounded-md bg-accent px-4 text-xs font-medium text-white transition-colors hover:bg-accent-hover active:translate-y-[1px]"
                     >
                       <Play size={14} weight="fill" />
-                      <span>Run Temporal Agent</span>
+                      <span>Run Harness</span>
                     </button>
                   )}
                 </div>
               </div>
+
+              {agentMode === 'live-llm' && showLlmConfig && (
+                <div className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-line bg-bg p-3.5 sm:grid-cols-5">
+                  <div>
+                    <label htmlFor="llm-prov" className="block font-mono text-[11px] text-ink-soft">Provider</label>
+                    <select
+                      id="llm-prov"
+                      value={providerKind}
+                      onChange={(e) => onProviderKindChange(e.target.value as LlmProviderKind)}
+                      className="mt-1 h-8 w-full rounded border border-line bg-surface px-2 font-mono text-xs text-ink"
+                    >
+                      <option value="openai">OpenAI / DeepSeek</option>
+                      <option value="anthropic">Anthropic Claude</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="ollama">Local Ollama</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label htmlFor="llm-base" className="block font-mono text-[11px] text-ink-soft">Base URL</label>
+                    <input id="llm-base" type="text" value={llmBaseUrl} onChange={(e) => onLlmBaseUrlChange(e.target.value)} className="mt-1 h-8 w-full rounded border border-line bg-surface px-2.5 font-mono text-xs text-ink" />
+                  </div>
+                  <div>
+                    <label htmlFor="llm-model" className="block font-mono text-[11px] text-ink-soft">Model</label>
+                    <input id="llm-model" type="text" value={llmModel} onChange={(e) => onLlmModelChange(e.target.value)} className="mt-1 h-8 w-full rounded border border-line bg-surface px-2.5 font-mono text-xs text-ink" />
+                  </div>
+                  <div>
+                    <label htmlFor="llm-turns" className="block font-mono text-[11px] text-ink-soft">Max Turns</label>
+                    <input id="llm-turns" type="number" min={2} max={24} value={maxTurns} onChange={(e) => onMaxTurnsChange(Number(e.target.value) || 12)} className="mt-1 h-8 w-full rounded border border-line bg-surface px-2 font-mono text-xs text-ink" />
+                  </div>
+                  <div className="sm:col-span-5">
+                    <label htmlFor="llm-key" className="block font-mono text-[11px] text-ink-soft">API Key (memory only, never logged or saved)</label>
+                    <input id="llm-key" type="password" value={llmApiKey} onChange={(e) => onLlmApiKeyChange(e.target.value)} placeholder="sk-... / AIza... / sk-ant-..." className="mt-1 h-8 w-full rounded border border-line bg-surface px-2.5 font-mono text-xs text-ink" />
+                  </div>
+                </div>
+              )}
 
               {agentMode === 'webgpu-local' && (
                 <div className="mt-4 rounded-md border border-line bg-bg p-3.5 text-xs">
                   {savedCheckpoints.length === 0 ? (
                     <div className="flex items-center justify-between">
                       <span className="text-muted">No trained WebGPU checkpoints saved in IndexedDB yet.</span>
-                      <button type="button" onClick={onGoToTrainer} className="font-mono text-accent underline">
-                        Open WebGPU Lab
-                      </button>
+                      <button type="button" onClick={onGoToTrainer} className="font-mono text-accent underline">Open Training Lab</button>
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      <label className="block font-mono text-[11px] text-muted">
-                        DEPLOY SAVED WEBGPU CHECKPOINT BACK INTO {epoch.year}
-                      </label>
                       <select
                         value={selectedCkptId || savedCheckpoints[0]?.id}
                         onChange={(e) => setSelectedCkptId(e.target.value)}
                         className="h-8 w-full rounded border border-line bg-surface px-2.5 font-mono text-xs text-ink"
                       >
                         {savedCheckpoints.map((ck) => (
-                          <option key={ck.id} value={ck.id}>
-                            {ck.name} · Loss {ck.finalLoss}
-                          </option>
+                          <option key={ck.id} value={ck.id}>{ck.name} · Loss {ck.finalLoss}</option>
                         ))}
                       </select>
                       {localModelOutput && (
@@ -657,48 +716,18 @@ export function TimePortalWorkspace({
                 </div>
               )}
 
-              {agentMode === 'live-llm' && showLlmConfig && (
-                <div className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-line bg-bg p-3.5 sm:grid-cols-3">
-                  <div>
-                    <label htmlFor="llm-base" className="block font-mono text-[11px] text-ink-soft">Base URL</label>
-                    <input id="llm-base" type="text" value={llmBaseUrl} onChange={(e) => onLlmBaseUrlChange(e.target.value)} className="mt-1 h-8 w-full rounded border border-line bg-surface px-2.5 font-mono text-xs text-ink" />
-                  </div>
-                  <div>
-                    <label htmlFor="llm-model" className="block font-mono text-[11px] text-ink-soft">Model</label>
-                    <input id="llm-model" type="text" value={llmModel} onChange={(e) => onLlmModelChange(e.target.value)} className="mt-1 h-8 w-full rounded border border-line bg-surface px-2.5 font-mono text-xs text-ink" />
-                  </div>
-                  <div>
-                    <label htmlFor="llm-key" className="block font-mono text-[11px] text-ink-soft">API Key (memory only)</label>
-                    <input id="llm-key" type="password" value={llmApiKey} onChange={(e) => onLlmApiKeyChange(e.target.value)} placeholder="sk-..." className="mt-1 h-8 w-full rounded border border-line bg-surface px-2.5 font-mono text-xs text-ink" />
-                  </div>
-                </div>
-              )}
-
               <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
                 <label className="flex items-center gap-2 text-xs text-ink-soft">
-                  <input
-                    type="checkbox"
-                    checked={strictTemporalMode}
-                    onChange={(e) => onStrictTemporalModeChange(e.target.checked)}
-                    className="rounded border-line accent-accent"
-                  />
+                  <input type="checkbox" checked={strictTemporalMode} onChange={(e) => onStrictTemporalModeChange(e.target.checked)} className="accent-accent" />
                   <span>Strict Temporal &amp; Era-Lock Mode ({session.blockedFutureHits} blocked)</span>
                 </label>
 
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void onRunManualExperiment()}
-                    className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink"
-                  >
+                  <button type="button" onClick={() => void onRunManualExperiment()} className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink">
                     <Flask size={13} />
                     <span>Numeric Probe</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowManualSolver((v) => !v)}
-                    className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink"
-                  >
+                  <button type="button" onClick={() => setShowManualSolver((v) => !v)} className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink">
                     <TerminalWindow size={13} />
                     <span>{showManualSolver ? 'Hide Submit' : 'Direct Submit'}</span>
                   </button>
@@ -727,14 +756,7 @@ export function TimePortalWorkspace({
                     <textarea id="proof-summary-input" rows={3} value={proofSummary} onChange={(e) => setProofSummary(e.target.value)} placeholder={displayTemplate.proofSummary} className="mt-1 w-full rounded-md border border-line bg-surface p-3 text-xs text-ink" />
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClosedForm(displayTemplate.closedForm);
-                        setProofSummary(displayTemplate.proofSummary);
-                      }}
-                      className="font-mono text-xs text-accent hover:underline"
-                    >
+                    <button type="button" onClick={() => { setClosedForm(displayTemplate.closedForm); setProofSummary(displayTemplate.proofSummary); }} className="font-mono text-xs text-accent hover:underline">
                       Fill Reference Proof
                     </button>
                     <button type="submit" disabled={submitting} className="flex h-9 items-center gap-2 rounded-md bg-accent px-4 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50">
@@ -745,12 +767,42 @@ export function TimePortalWorkspace({
               )}
             </div>
 
+            {/* Parallel Tree-Search Branch Board */}
+            {branches.length > 0 && (
+              <div className="rounded-md border border-line bg-surface p-5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <TreeStructure size={16} className="text-accent" />
+                    <h3 className="text-sm font-medium text-ink">Parallel Hypothesis Tree Search &amp; DPO Harvesting</h3>
+                  </div>
+                  <span className="font-mono text-[11px] text-muted">{branches.length} branches</span>
+                </div>
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  {branches.map((br) => (
+                    <div
+                      key={br.branchId}
+                      className={`rounded-md border p-3 text-xs ${
+                        br.status === 'winning'
+                          ? 'border-verified/40 bg-verified/5'
+                          : br.status === 'pruned'
+                            ? 'border-danger/30 bg-danger/5'
+                            : 'border-line bg-bg'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-mono text-[10px]">
+                        <span className="font-medium text-ink">{br.status.toUpperCase()}</span>
+                        <span className="tabular-nums text-accent">PRM {br.processScore}/100</span>
+                      </div>
+                      <div className="mt-1 font-medium text-ink">{br.strategy}</div>
+                      <p className="mt-1 text-[11px] text-ink-soft">{br.toolSummary}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {lastVerification && (
-              <div
-                className={`rounded-md border p-4 ${
-                  lastVerification.verified ? 'border-verified/40 bg-verified/5' : 'border-danger/30 bg-danger/5'
-                }`}
-              >
+              <div className={`rounded-md border p-4 ${lastVerification.verified ? 'border-verified/40 bg-verified/5' : 'border-danger/30 bg-danger/5'}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Sparkle size={16} className={lastVerification.verified ? 'text-verified' : 'text-danger'} />
@@ -761,27 +813,19 @@ export function TimePortalWorkspace({
                     </span>
                   </div>
                   {lastVerification.verified && (
-                    <button
-                      type="button"
-                      onClick={() => onTabChange('vault')}
-                      className="flex h-8 items-center gap-1.5 rounded bg-verified px-3 text-xs font-medium text-white hover:opacity-90"
-                    >
+                    <button type="button" onClick={() => onTabChange('vault')} className="flex h-8 items-center gap-1.5 rounded bg-verified px-3 text-xs font-medium text-white hover:opacity-90">
                       <LockKeyOpen size={13} />
                       <span>Open Reverse-Engineer Vault</span>
                     </button>
                   )}
                 </div>
-
                 <p className="mt-1.5 text-xs text-ink-soft">{lastVerification.feedback}</p>
-
                 <div className="mt-3 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {lastVerification.checks.map((chk, idx) => (
                     <div key={idx} className="rounded border border-line bg-surface px-2.5 py-1.5 text-xs">
                       <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
                         <span className="font-medium text-ink">{chk.name}</span>
-                        <span className={chk.passed ? 'text-verified' : 'text-danger'}>
-                          {chk.passed ? 'PASS' : 'FAIL'}
-                        </span>
+                        <span className={chk.passed ? 'text-verified' : 'text-danger'}>{chk.passed ? 'PASS' : 'FAIL'}</span>
                       </div>
                       <div className="mt-0.5 text-[11px] text-muted">{chk.detail}</div>
                     </div>
@@ -790,66 +834,65 @@ export function TimePortalWorkspace({
               </div>
             )}
 
+            {/* Tool Execution Trace with Step-Level Forking */}
             <div className="rounded-md border border-line bg-surface p-5">
               <div className="flex items-center justify-between border-b border-line pb-3">
-                <h3 className="text-sm font-medium text-ink">Tool Execution &amp; Reasoning Trace</h3>
-                <span className="font-mono text-xs text-muted tabular-nums">
-                  {toolCalls.length} tool call{toolCalls.length === 1 ? '' : 's'}
-                </span>
+                <h3 className="text-sm font-medium text-ink">Tool Execution Trace (Step-Level Rollout Forking)</h3>
+                <span className="font-mono text-xs text-muted tabular-nums">{toolCalls.length} calls</span>
               </div>
 
               {thoughts.length === 0 && toolCalls.length === 0 ? (
                 <div className="py-10 text-center text-xs text-muted">
-                  Click &quot;Run Temporal Agent&quot; to stream pre-{epoch.year} archive searches, peer correspondence, experiments, and verification.
+                  Click &quot;Run Harness&quot; to run Parallel Tree-Search (Falsifier → PSLQ → CAS → Pre-Submit Self-Check → Unlock).
                 </div>
               ) : (
-                <div className="mt-4 space-y-3">
+                <div className="mt-4 space-y-2.5">
                   {thoughts.map((th, i) => (
-                    <div key={`thought-${th.stepIndex}-${i}`} className="rounded-md border border-line bg-bg/70 px-3.5 py-2.5 text-xs leading-relaxed text-ink-soft">
+                    <div key={`thought-${th.stepIndex}-${i}`} className="rounded-md border border-line bg-bg/70 px-3.5 py-2.5 text-xs text-ink-soft">
                       <span className="mr-2 font-mono text-[11px] font-medium text-accent">[STEP {th.stepIndex}]</span>
                       {th.text}
+                      {th.reasoning && (
+                        <div className="mt-1.5 border-t border-line pt-1.5 font-mono text-[11px] text-muted">
+                          REASONING: {th.reasoning}
+                        </div>
+                      )}
                     </div>
                   ))}
 
                   {toolCalls.map((tc) => {
                     const expanded = expandedTools.has(tc.id);
                     return (
-                      <div
-                        key={tc.id}
-                        className={`rounded-md border ${
-                          tc.temporalViolation ? 'border-amber/50 bg-amber/5' : 'border-line bg-surface'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggleTool(tc.id)}
-                          className="flex w-full items-center justify-between px-3.5 py-2.5 text-left"
-                        >
-                          <div className="flex items-center gap-2.5">
+                      <div key={tc.id} className={`rounded-md border ${tc.temporalViolation ? 'border-amber/50 bg-amber/5' : 'border-line bg-surface'}`}>
+                        <div className="flex items-center justify-between px-3.5 py-2">
+                          <button type="button" onClick={() => toggleTool(tc.id)} className="flex flex-1 items-center gap-2 text-left">
                             {expanded ? <CaretDown size={13} /> : <CaretRight size={13} />}
                             <span className="rounded bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium text-accent">
                               {tc.toolName}
                             </span>
-                            {tc.temporalViolation && (
-                              <ShieldWarning size={13} className="text-amber" />
-                            )}
-                            <span className="max-w-[340px] truncate font-mono text-xs text-ink-soft">
-                              {JSON.stringify(tc.args)}
-                            </span>
+                            {tc.temporalViolation && <ShieldWarning size={13} className="text-amber" />}
+                            <span className="max-w-[300px] truncate font-mono text-xs text-ink-soft">{JSON.stringify(tc.args)}</span>
+                          </button>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              title={`Fork a new session at step ${tc.stepIndex}`}
+                              onClick={() => void onForkAtStep(tc.stepIndex)}
+                              className="flex items-center gap-1 rounded border border-line bg-bg px-2 py-0.5 font-mono text-[10px] text-ink-soft hover:border-accent hover:text-accent"
+                            >
+                              <GitFork size={11} />
+                              <span>Fork@{tc.stepIndex}</span>
+                            </button>
+                            <span className="font-mono text-[11px] text-muted tabular-nums">{tc.durationMs}ms</span>
                           </div>
-                          <span className="font-mono text-[11px] text-muted tabular-nums">{tc.durationMs}ms</span>
-                        </button>
+                        </div>
 
                         {expanded && (
                           <div className="border-t border-line bg-bg p-3 font-mono text-[11px] text-ink-soft">
                             <div className="text-muted">ARGS:</div>
-                            <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-words">
-                              {JSON.stringify(tc.args, null, 2)}
-                            </pre>
+                            <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-words">{JSON.stringify(tc.args, null, 2)}</pre>
                             <div className="mt-2 text-muted">RESULT:</div>
-                            <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words">
-                              {JSON.stringify(tc.result, null, 2)}
-                            </pre>
+                            <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words">{JSON.stringify(tc.result, null, 2)}</pre>
                           </div>
                         )}
                       </div>

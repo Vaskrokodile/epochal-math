@@ -12,6 +12,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import type {
   CudaEnvironmentStatus,
+  CudaInferResult,
   CudaJobStatus,
   EpochPublic,
   SessionRecord,
@@ -22,6 +23,7 @@ import {
   fetchCudaJobs,
   fetchCudaStatus,
   fetchTrainingCorpus,
+  inferCudaJob,
   startCudaJob,
 } from '../lib/api';
 import {
@@ -111,6 +113,10 @@ export function WebGPUTrainerStudio({
   const [cudaSteps, setCudaSteps] = useState<number>(30);
   const [cudaLoraRank, setCudaLoraRank] = useState<number>(8);
   const [cudaLaunching, setCudaLaunching] = useState(false);
+  const [cudaInferPrompt, setCudaInferPrompt] = useState<string>('Derive the exact closed form using pre-cutoff tools:');
+  const [cudaInferring, setCudaInferring] = useState(false);
+  const [cudaInferResult, setCudaInferResult] = useState<CudaInferResult | null>(null);
+  const [cudaInferError, setCudaInferError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -662,26 +668,107 @@ export function WebGPUTrainerStudio({
 
                   {activeCudaJob ? (
                     <div className="mt-4 space-y-4">
-                      <div className="grid grid-cols-3 gap-3 font-mono text-xs tabular-nums">
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 font-mono text-xs tabular-nums">
                         <div className="rounded border border-line bg-bg p-3">
                           <div className="text-[10px] text-muted">STEP</div>
                           <div className="mt-0.5 text-xl font-medium text-ink">
-                            {activeCudaJob.metrics.step ?? 0}
+                            {activeCudaJob.metrics.step ?? 0}/{activeCudaJob.metrics.totalSteps ?? cudaSteps}
                           </div>
                         </div>
                         <div className="rounded border border-line bg-bg p-3">
-                          <div className="text-[10px] text-muted">CUDA LOSS</div>
+                          <div className="text-[10px] text-muted">CUDA LOSS / VAL</div>
                           <div className="mt-0.5 text-xl font-medium text-accent">
                             {activeCudaJob.metrics.loss !== undefined ? activeCudaJob.metrics.loss.toFixed(4) : '—'}
                           </div>
+                          {activeCudaJob.metrics.valLoss !== undefined && (
+                            <div className="text-[10px] text-muted">Val: {activeCudaJob.metrics.valLoss.toFixed(3)}</div>
+                          )}
+                        </div>
+                        <div className="rounded border border-line bg-bg p-3">
+                          <div className="text-[10px] text-muted">WIN RATE / REWARD</div>
+                          <div className="mt-0.5 text-xl font-medium text-verified">
+                            {activeCudaJob.metrics.dpoWinRate !== undefined
+                              ? `${activeCudaJob.metrics.dpoWinRate}%`
+                              : activeCudaJob.metrics.rewardMean !== undefined
+                                ? `${(activeCudaJob.metrics.rewardMean * 100).toFixed(1)}%`
+                                : '—'}
+                          </div>
+                          {activeCudaJob.metrics.dpoMargin !== undefined && (
+                            <div className="text-[10px] text-muted">
+                              Margin: {activeCudaJob.metrics.dpoMargin >= 0 ? '+' : ''}{activeCudaJob.metrics.dpoMargin}
+                            </div>
+                          )}
                         </div>
                         <div className="rounded border border-line bg-bg p-3">
                           <div className="text-[10px] text-muted">METHOD / MODEL</div>
                           <div className="mt-0.5 truncate text-sm font-medium text-ink">
-                            {activeCudaJob.method.toUpperCase()} · {activeCudaJob.baseModel}
+                            {activeCudaJob.method.toUpperCase()}
                           </div>
+                          <div className="truncate text-[10px] text-muted">{activeCudaJob.baseModel}</div>
                         </div>
                       </div>
+
+                      {activeCudaJob.status === 'completed' && activeCudaJob.baseModel === 'epochal-local-cuda' && (
+                        <div className="rounded border border-accent/30 bg-bg p-3.5 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="font-mono text-[11px] font-semibold uppercase text-accent">
+                              Live GPU A/B Inference · Base Untrained vs Trained CUDA LoRA
+                            </div>
+                            <button
+                              type="button"
+                              disabled={cudaInferring}
+                              onClick={async () => {
+                                setCudaInferring(true);
+                                setCudaInferError(null);
+                                try {
+                                  const res = await inferCudaJob({
+                                    jobId: activeCudaJob.id,
+                                    prompt: cudaInferPrompt,
+                                    maxTokens: 44,
+                                  });
+                                  setCudaInferResult(res);
+                                } catch (err) {
+                                  setCudaInferError(err instanceof Error ? err.message : 'CUDA inference failed');
+                                } finally {
+                                  setCudaInferring(false);
+                                }
+                              }}
+                              className="rounded bg-accent px-3 py-1 font-mono text-[11px] font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                            >
+                              {cudaInferring ? 'Running on GPU...' : 'Run A/B Eval on RTX 3060'}
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            value={cudaInferPrompt}
+                            onChange={(e) => setCudaInferPrompt(e.target.value)}
+                            className="w-full rounded border border-line bg-surface px-2.5 py-1.5 font-mono text-xs text-ink"
+                          />
+                          {cudaInferError && <div className="font-mono text-xs text-danger">{cudaInferError}</div>}
+                          {cudaInferResult && (
+                            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 font-mono text-[11px]">
+                              <div className="rounded border border-line bg-surface p-2.5">
+                                <div className="flex justify-between text-[10px] text-muted">
+                                  <span>BASE UNTRAINED (BEFORE)</span>
+                                  <span>Conf {(cudaInferResult.baseAvgProb * 100).toFixed(1)}%</span>
+                                </div>
+                                <div className="mt-1 whitespace-pre-wrap break-words text-ink-soft">
+                                  {cudaInferResult.baseOutput}
+                                </div>
+                              </div>
+                              <div className="rounded border border-verified/40 bg-verified/5 p-2.5">
+                                <div className="flex justify-between text-[10px] text-verified">
+                                  <span>TRAINED CUDA LORA ({cudaInferResult.method.toUpperCase()})</span>
+                                  <span>Conf {(cudaInferResult.tunedAvgProb * 100).toFixed(1)}% · {cudaInferResult.elapsedMs}ms</span>
+                                </div>
+                                <div className="mt-1 whitespace-pre-wrap break-words text-ink">
+                                  {cudaInferResult.tunedOutput}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       <div className="rounded border border-line bg-bg p-3 font-mono text-[11px] text-ink-soft">
                         <div className="text-muted">OUTPUT CHECKPOINT: {activeCudaJob.outputDir}</div>

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { CudaEnvironmentStatus, CudaJobStatus, EpochId, TrainingCorpusBundle } from '../../../shared/types.js';
+import type { CudaEnvironmentStatus, CudaInferResult, CudaJobStatus, EpochId, TrainingCorpusBundle } from '../../../shared/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -190,11 +190,7 @@ export async function startCudaTrainingJob(params: {
     if (!trimmed) return;
     if (trimmed.startsWith('METRIC ')) {
       try {
-        const m = JSON.parse(trimmed.slice(7)) as {
-          step?: number;
-          loss?: number;
-          rewardMean?: number;
-        };
+        const m = JSON.parse(trimmed.slice(7)) as CudaJobStatus['metrics'];
         job.metrics = { ...job.metrics, ...m };
       } catch {
         // ignore parse issue
@@ -219,4 +215,47 @@ export async function startCudaTrainingJob(params: {
   });
 
   return job;
+}
+
+export async function inferCudaCheckpoint(params: {
+  jobId: string;
+  prompt: string;
+  maxTokens?: number;
+}): Promise<CudaInferResult> {
+  if (!/^cuda-[a-f0-9]{8}$/.test(params.jobId)) {
+    throw new Error('Invalid CUDA jobId format.');
+  }
+  const ckptPath = path.join(RUNS_ROOT, params.jobId, 'checkpoint', 'epochal_cuda_lora.pt');
+  if (!fs.existsSync(ckptPath)) {
+    throw new Error(`Checkpoint not found for job ${params.jobId}. Complete a local CUDA run first.`);
+  }
+  const safeMax = Math.max(8, Math.min(96, Math.floor(params.maxTokens ?? 44)));
+  return new Promise<CudaInferResult>((resolve, reject) => {
+    execFile(
+      'python',
+      [
+        TRAIN_SCRIPT,
+        '--infer',
+        '--checkpoint',
+        ckptPath,
+        '--prompt',
+        params.prompt.slice(0, 600),
+        '--max-tokens',
+        String(safeMax),
+      ],
+      { timeout: 30000, cwd: REPO_ROOT },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr?.trim() || err.message));
+          return;
+        }
+        try {
+          const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+          resolve(JSON.parse(lines[lines.length - 1]) as CudaInferResult);
+        } catch {
+          reject(new Error('Failed to parse CUDA inference output.'));
+        }
+      },
+    );
+  });
 }

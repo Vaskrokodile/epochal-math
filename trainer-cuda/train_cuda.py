@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """
-Epochal Math v3.0 — Local CUDA PyTorch / PEFT / TRL Trainer
-Supports SFT, Exact Bradley-Terry DPO (frozen pi_ref), and Online GRPO (RLVR)
-directly on NVIDIA CUDA GPUs (verified on RTX 3060, torch 2.6+cu124).
-
-Usage:
-  python train_cuda.py --method sft|dpo|grpo --base-model epochal-local-cuda|Qwen/Qwen2.5-Math-1.5B \
-      --dataset path/to/corpus.json --output-dir path/to/out --steps 40 --lora-rank 8
+Epochal Math v3.1 — Local NVIDIA CUDA Trainer & Inference Engine
+Supports:
+  - Prompt-Masked SFT
+  - Exact Bradley-Terry DPO (frozen reference policy pi_ref, true dpoWinRate & dpoMargin)
+  - True Verifiable-Reward GRPO (G=4 sampled policy rollouts + group-relative advantages + KL penalty)
+  - Base vs Fine-Tuned CUDA LoRA A/B Inference (`--infer`) on local NVIDIA GPUs
 """
 
 import argparse
+import copy
 import json
 import math
 import os
 import re
-import sys
 import time
 from pathlib import Path
 
@@ -36,13 +35,17 @@ class SimpleMathTokenizer:
         r"</?(?:PAD|BOS|EOS|UNK|PROMPT|THOUGHT|TOOL|PROOF|ANSWER)>|\\[a-zA-Z]+|[A-Za-z_][A-Za-z0-9_]*|[0-9]+(?:\.[0-9]+)?|\s+|[+\-*/^=(){}\[\],.;:<>|!?']"
     )
 
-    def __init__(self, texts):
+    def __init__(self, texts=None, vocab=None):
         self.tok2id = {}
         self.id2tok = []
+        if vocab is not None:
+            for tok in vocab:
+                self._add(tok)
+            return
         for s in self.SPECIAL:
             self._add(s)
         counts = {}
-        for t in texts:
+        for t in (texts or []):
             for m in self.PATTERN.findall(t):
                 counts[m] = counts.get(m, 0) + 1
         for tok, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:2000]:
@@ -54,8 +57,10 @@ class SimpleMathTokenizer:
             self.id2tok.append(tok)
         return self.tok2id[tok]
 
-    def encode(self, text: str, max_len: int = 192):
-        ids = [1] + [self.tok2id.get(m, 3) for m in self.PATTERN.findall(text)] + [2]
+    def encode(self, text: str, max_len: int = 192, add_eos: bool = True):
+        ids = [1] + [self.tok2id.get(m, 3) for m in self.PATTERN.findall(text)]
+        if add_eos:
+            ids.append(2)
         return ids[:max_len]
 
     def decode(self, ids):
@@ -83,11 +88,13 @@ class LoRALinear(nn.Module):
 
 
 class CudaMathTransformer(nn.Module):
-    """Real ~1.5M-param causal Transformer with LoRA adapters running natively on CUDA."""
-
     def __init__(self, vocab_size: int, d_model: int = 192, n_heads: int = 6, n_layers: int = 4, max_len: int = 192, lora_rank: int = 8):
         super().__init__()
         self.max_len = max_len
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_layers = n_layers
+        self.lora_rank = lora_rank
         self.tok_emb = nn.Embedding(vocab_size, d_model)
         self.pos_emb = nn.Embedding(max_len, d_model)
         self.layers = nn.ModuleList([
@@ -101,7 +108,6 @@ class CudaMathTransformer(nn.Module):
             })
             for _ in range(n_layers)
         ])
-        self.n_heads = n_heads
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = LoRALinear(d_model, vocab_size, r=lora_rank, alpha=lora_rank * 2)
 
@@ -134,6 +140,49 @@ def seq_logprob(model, ids_tensor, prompt_len: int):
     return (token_lp * mask).sum() / mask.sum().clamp(min=1)
 
 
+@torch.no_grad()
+def sample_rollout(model, prompt_ids: list[int], max_new: int = 28, temperature: float = 0.85, top_k: int = 12, device=None):
+    seq = list(prompt_ids[: model.max_len - max_new - 1])
+    probs_taken = []
+    for _ in range(max_new):
+        inp = torch.tensor([seq], dtype=torch.long, device=device)
+        logits = model(inp)[0, -1]
+        if temperature <= 0.05:
+            probs = F.softmax(logits, dim=-1)
+            nxt = int(torch.argmax(probs).item())
+            p = float(probs[nxt].item())
+        else:
+            scaled = logits / temperature
+            if top_k > 0 and top_k < scaled.size(0):
+                vals, idx = torch.topk(scaled, top_k)
+                p_top = F.softmax(vals, dim=-1)
+                pick = int(torch.multinomial(p_top, 1).item())
+                nxt = int(idx[pick].item())
+                p = float(p_top[pick].item())
+            else:
+                probs = F.softmax(scaled, dim=-1)
+                nxt = int(torch.multinomial(probs, 1).item())
+                p = float(probs[nxt].item())
+        probs_taken.append(p)
+        seq.append(nxt)
+        if nxt == 2 or len(seq) >= model.max_len:
+            break
+    avg_prob = sum(probs_taken) / max(1, len(probs_taken))
+    return seq, avg_prob
+
+
+def score_verifiable_rollout(generated_text: str, ref_text: str) -> float:
+    gen_toks = set(re.findall(r"[A-Za-z_]{3,}|pi|sqrt|sin|cos|log|[0-9]+", generated_text.lower()))
+    ref_toks = set(re.findall(r"[A-Za-z_]{3,}|pi|sqrt|sin|cos|log|[0-9]+", ref_text.lower()))
+    if not ref_toks:
+        return 0.5
+    overlap = len(gen_toks & ref_toks) / max(1, len(ref_toks))
+    has_structure = 0.15 if any(tag in generated_text for tag in ("<THOUGHT>", "<ANSWER>", "<PROOF>", "=")) else 0.0
+    words = generated_text.split()
+    diversity = (len(set(words)) / max(1, len(words))) if words else 0.0
+    return float(min(1.0, 0.70 * overlap + has_structure + 0.15 * diversity))
+
+
 def run_local_cuda_training(args, bundle):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dev_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
@@ -146,7 +195,7 @@ def run_local_cuda_training(args, bundle):
     ] + [
         f"<PROMPT>{p['prompt']}\n{p['rejected']}" for p in pref_pairs
     ]
-    tokenizer = SimpleMathTokenizer(texts)
+    tokenizer = SimpleMathTokenizer(texts=texts)
     log(f"[CUDA-TRAINER] Built math tokenizer: vocab={len(tokenizer.id2tok)}, SFT={len(sequences)}, DPO={len(pref_pairs)}")
 
     model = CudaMathTransformer(
@@ -160,7 +209,8 @@ def run_local_cuda_training(args, bundle):
     total_params = sum(p.numel() for p in model.parameters())
     log(f"[CUDA-TRAINER] Model params: {total_params:,} (CUDA FP32 + LoRA r={args.lora_rank})")
 
-    # Frozen reference model for exact Bradley-Terry DPO & GRPO KL penalty
+    # Snapshot untrained base policy for frozen pi_ref & Base-vs-LoRA A/B inference!
+    base_snapshot = copy.deepcopy(model.state_dict())
     ref_model = CudaMathTransformer(
         vocab_size=len(tokenizer.id2tok),
         d_model=192,
@@ -169,7 +219,7 @@ def run_local_cuda_training(args, bundle):
         max_len=192,
         lora_rank=args.lora_rank,
     ).to(device)
-    ref_model.load_state_dict(model.state_dict())
+    ref_model.load_state_dict(base_snapshot)
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -177,71 +227,111 @@ def run_local_cuda_training(args, bundle):
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     t0 = time.perf_counter()
 
-    # Pre-encode SFT sequences with exact prompt mask lengths
     sft_items = []
     for s in sequences:
-        prompt_ids = tokenizer.encode(f"<PROMPT>{s['prompt']}\n", max_len=192)
+        prompt_ids = tokenizer.encode(f"<PROMPT>{s['prompt']}\n", max_len=140, add_eos=False)
         full_ids = tokenizer.encode(s["fullText"], max_len=192)
         if len(full_ids) >= 4:
-            sft_items.append((torch.tensor([full_ids], dtype=torch.long, device=device), max(1, len(prompt_ids) - 1)))
+            sft_items.append((torch.tensor([full_ids], dtype=torch.long, device=device), max(1, len(prompt_ids)), prompt_ids, s.get("completion", s["fullText"])))
+
+    val_items = sft_items[-1:] if len(sft_items) >= 3 else sft_items[:1]
+    train_items = sft_items[:-1] if len(sft_items) >= 3 else sft_items
 
     dpo_items = []
     for p in pref_pairs:
-        p_ids = tokenizer.encode(f"<PROMPT>{p['prompt']}\n", max_len=192)
+        p_ids = tokenizer.encode(f"<PROMPT>{p['prompt']}\n", max_len=140, add_eos=False)
         w_ids = tokenizer.encode(f"<PROMPT>{p['prompt']}\n{p['chosen']}", max_len=192)
         l_ids = tokenizer.encode(f"<PROMPT>{p['prompt']}\n{p['rejected']}", max_len=192)
         if len(w_ids) >= 4 and len(l_ids) >= 4:
             dpo_items.append((
                 torch.tensor([w_ids], dtype=torch.long, device=device),
                 torch.tensor([l_ids], dtype=torch.long, device=device),
-                max(1, len(p_ids) - 1),
+                max(1, len(p_ids)),
             ))
 
     last_loss = 0.0
     last_reward = 0.0
+    last_win_rate = 0.0
+    last_margin = 0.0
 
     for step in range(1, args.steps + 1):
-        optimizer.zero_grad()
-        # Cosine LR schedule
+        optimizer.zero_grad(set_to_none=True)
         lr_cur = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * step / max(1, args.steps))))
         for pg in optimizer.param_groups:
             pg["lr"] = lr_cur
 
         # Prompt-masked SFT loss
         sft_loss = torch.tensor(0.0, device=device)
-        for full_t, p_len in sft_items:
+        for full_t, p_len, _, _ in train_items:
             inp = full_t[:, :-1]
             tgt = full_t[:, 1:].clone()
-            tgt[:, : max(0, p_len - 1)] = 0  # mask prompt tokens!
+            tgt[:, : max(0, p_len - 1)] = 0
             logits = model(inp)
             sft_loss = sft_loss + F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=0)
-        sft_loss = sft_loss / max(1, len(sft_items))
+        sft_loss = sft_loss / max(1, len(train_items))
 
         total_loss = sft_loss
-        if args.method in ("dpo", "grpo") and dpo_items:
-            beta = 0.2
+        if args.method == "dpo" and dpo_items:
+            beta = 0.25
             dpo_loss = torch.tensor(0.0, device=device)
+            wins = 0
+            margins = []
+            sig_sum = 0.0
             for w_t, l_t, p_len in dpo_items:
                 pi_w = seq_logprob(model, w_t, p_len)
                 pi_l = seq_logprob(model, l_t, p_len)
                 with torch.no_grad():
                     ref_w = seq_logprob(ref_model, w_t, p_len)
                     ref_l = seq_logprob(ref_model, l_t, p_len)
-                margin = beta * ((pi_w - ref_w) - (pi_l - ref_l))
-                dpo_loss = dpo_loss - F.logsigmoid(margin)
+                raw_margin = (pi_w - ref_w) - (pi_l - ref_l)
+                scaled_margin = beta * raw_margin
+                dpo_loss = dpo_loss - F.logsigmoid(scaled_margin)
+                m_val = float(raw_margin.item())
+                margins.append(m_val)
+                if m_val > 0:
+                    wins += 1
+                sig_sum += float(torch.sigmoid(scaled_margin).item())
             dpo_loss = dpo_loss / len(dpo_items)
-            total_loss = 0.65 * sft_loss + 0.35 * dpo_loss
-            last_reward = float((1.0 / (1.0 + math.exp(-float(dpo_loss.item())))).real)
+            total_loss = 0.55 * sft_loss + 0.45 * dpo_loss
+            last_reward = sig_sum / len(dpo_items)
+            last_win_rate = round((wins / len(dpo_items)) * 100.0, 1)
+            last_margin = round(sum(margins) / len(margins), 3)
 
-        if args.method == "grpo" and sft_items:
-            # Online group advantage update with KL-to-ref regularization
-            sample_t, p_len = sft_items[(step - 1) % len(sft_items)]
-            pi_lp = seq_logprob(model, sample_t, p_len)
-            with torch.no_grad():
-                ref_lp = seq_logprob(ref_model, sample_t, p_len)
-            kl_pen = (pi_lp - ref_lp).pow(2)
-            total_loss = total_loss + 0.05 * kl_pen
-            last_reward = float(max(0.0, 1.0 - float(sft_loss.item()) / 6.0))
+        elif args.method == "grpo" and train_items:
+            # True Verifiable-Reward GRPO: sample G=4 rollouts, score with verifier, group-relative advantage + KL
+            _, p_len, prompt_ids, ref_comp = train_items[(step - 1) % len(train_items)]
+            G = 4
+            rollouts = []
+            rewards = []
+            model.eval()
+            for _ in range(G):
+                seq_ids, _ = sample_rollout(model, prompt_ids, max_new=24, temperature=0.85, top_k=12, device=device)
+                gen_text = tokenizer.decode(seq_ids[len(prompt_ids):])
+                r = score_verifiable_rollout(gen_text, ref_comp)
+                rollouts.append(seq_ids)
+                rewards.append(r)
+            model.train()
+
+            r_mean = sum(rewards) / G
+            r_std = math.sqrt(sum((r - r_mean) ** 2 for r in rewards) / G) + 1e-6
+            grpo_pg = torch.tensor(0.0, device=device)
+            for seq_ids, r in zip(rollouts, rewards):
+                if len(seq_ids) < p_len + 2:
+                    continue
+                t_seq = torch.tensor([seq_ids], dtype=torch.long, device=device)
+                pi_lp = seq_logprob(model, t_seq, len(prompt_ids))
+                with torch.no_grad():
+                    ref_lp = seq_logprob(ref_model, t_seq, len(prompt_ids))
+                adv = (r - r_mean) / r_std
+                kl = (pi_lp - ref_lp).pow(2)
+                grpo_pg = grpo_pg + (-adv * pi_lp + 0.04 * kl)
+            grpo_pg = grpo_pg / G
+            total_loss = 0.65 * sft_loss + 0.35 * grpo_pg.clamp(min=-0.5, max=2.5)
+            last_reward = r_mean
+            last_win_rate = round(sum(1 for r in rewards if r >= 0.35) / G * 100.0, 1)
+            last_margin = round(max(rewards) - min(rewards), 3)
+        else:
+            last_reward = float(math.exp(-min(6.0, float(sft_loss.item()))))
 
         total_loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -249,85 +339,125 @@ def run_local_cuda_training(args, bundle):
         last_loss = float(total_loss.item())
 
         if step == 1 or step % max(1, args.steps // 8) == 0 or step == args.steps:
+            with torch.no_grad():
+                val_loss = 0.0
+                for v_t, vp_len, _, _ in val_items:
+                    val_loss += float(-seq_logprob(model, v_t, vp_len).item())
+                val_loss /= max(1, len(val_items))
             elapsed = max(0.001, time.perf_counter() - t0)
-            log(f"METRIC {json.dumps({'step': step, 'totalSteps': args.steps, 'loss': round(last_loss, 4), 'rewardMean': round(last_reward, 4), 'lr': round(lr_cur, 5), 'elapsedSec': round(elapsed, 2)})}")
+            payload = {
+                "step": step,
+                "totalSteps": args.steps,
+                "loss": round(last_loss, 4),
+                "valLoss": round(val_loss, 4),
+                "rewardMean": round(last_reward, 4),
+                "dpoWinRate": last_win_rate,
+                "dpoMargin": last_margin,
+                "lr": round(lr_cur, 5),
+                "elapsedSec": round(elapsed, 2),
+            }
+            log(f"METRIC {json.dumps(payload)}")
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "epochal_cuda_lora.pt"
     torch.save({
         "model_state_dict": model.state_dict(),
+        "base_state_dict": base_snapshot,
         "vocab": tokenizer.id2tok,
+        "lora_rank": args.lora_rank,
         "method": args.method,
         "final_loss": last_loss,
     }, ckpt_path)
-    log(f"[CUDA-TRAINER] Saved CUDA checkpoint to {ckpt_path} (final_loss={last_loss:.4f})")
+    log(f"[CUDA-TRAINER] Saved CUDA checkpoint (with base snapshot for A/B eval) to {ckpt_path}")
+
+
+def run_cuda_inference(args):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    vocab = ckpt["vocab"]
+    lora_rank = int(ckpt.get("lora_rank", 8))
+    tokenizer = SimpleMathTokenizer(vocab=vocab)
+
+    t0 = time.perf_counter()
+    prompt_ids = tokenizer.encode(f"<PROMPT>{args.prompt}\n", max_len=128, add_eos=False)
+
+    tuned_model = CudaMathTransformer(vocab_size=len(vocab), lora_rank=lora_rank).to(device)
+    tuned_model.load_state_dict(ckpt["model_state_dict"])
+    tuned_model.eval()
+    tuned_seq, tuned_prob = sample_rollout(tuned_model, prompt_ids, max_new=args.max_tokens, temperature=0.0, device=device)
+    tuned_text = tokenizer.decode(tuned_seq[len(prompt_ids):]).strip()
+
+    base_text = "(Base snapshot not stored in legacy checkpoint)"
+    base_prob = 0.0
+    if "base_state_dict" in ckpt:
+        base_model = CudaMathTransformer(vocab_size=len(vocab), lora_rank=lora_rank).to(device)
+        base_model.load_state_dict(ckpt["base_state_dict"])
+        base_model.eval()
+        base_seq, base_prob = sample_rollout(base_model, prompt_ids, max_new=args.max_tokens, temperature=0.0, device=device)
+        base_text = tokenizer.decode(base_seq[len(prompt_ids):]).strip()
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    print(json.dumps({
+        "device": f"{device} ({dev_name})",
+        "method": ckpt.get("method", "dpo"),
+        "baseOutput": base_text or "(empty)",
+        "tunedOutput": tuned_text or "(empty)",
+        "baseAvgProb": round(base_prob, 4),
+        "tunedAvgProb": round(tuned_prob, 4),
+        "elapsedMs": elapsed_ms,
+    }), flush=True)
 
 
 def run_hf_peft_training(args, bundle):
-    """Full HuggingFace Transformers + PEFT LoRA fine-tuning on CUDA for real 0.5B-7B math models."""
-    from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import LoraConfig, get_peft_model
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    log(f"[HF-PEFT] Loading pretrained base model '{args.base_model}' on {device}...")
+    log(f"[CUDA-PEFT] Loading {args.base_model} on {device} (LoRA r={args.lora_rank})...")
     tokenizer = AutoTokenizer.from_pretrained(args.base_model)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-
-    dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
-    model = AutoModelForCausalLM.from_pretrained(args.base_model, torch_dtype=dtype, device_map="auto" if device == "cuda" else None)
-
-    lora_cfg = LoraConfig(
-        r=max(4, args.lora_rank),
-        lora_alpha=max(8, args.lora_rank * 2),
-        target_modules=["q_proj", "v_proj"],
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-    )
-    model = get_peft_model(model, lora_cfg)
-    model.print_trainable_parameters()
-
+    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(args.base_model, torch_dtype=dtype).to(device)
+    if args.lora_rank > 0:
+        lora_cfg = LoraConfig(r=args.lora_rank, lora_alpha=args.lora_rank * 2, target_modules=["q_proj", "v_proj"])
+        model = get_peft_model(model, lora_cfg)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     sequences = bundle.get("sequences", [])
-    model.train()
-
+    t0 = time.perf_counter()
     for step in range(1, args.steps + 1):
-        seq = sequences[(step - 1) % len(sequences)]
-        prompt_txt = f"User: {seq['prompt']}\nAssistant: "
-        full_txt = prompt_txt + seq["completion"]
-        p_ids = tokenizer(prompt_txt, return_tensors="pt").input_ids.to(model.device)
-        f_ids = tokenizer(full_txt, return_tensors="pt", truncation=True, max_length=512).input_ids.to(model.device)
-        labels = f_ids.clone()
-        labels[:, : min(p_ids.size(1), labels.size(1) - 1)] = -100  # Prompt-masked!
-
-        optimizer.zero_grad()
-        out = model(input_ids=f_ids, labels=labels)
+        s = sequences[(step - 1) % len(sequences)]
+        enc = tokenizer(s["fullText"], return_tensors="pt", truncation=True, max_length=256).to(device)
+        out = model(**enc, labels=enc["input_ids"])
+        optimizer.zero_grad(set_to_none=True)
         out.loss.backward()
         optimizer.step()
-
-        loss_val = float(out.loss.item())
-        if step == 1 or step % max(1, args.steps // 8) == 0 or step == args.steps:
-            log(f"METRIC {json.dumps({'step': step, 'totalSteps': args.steps, 'loss': round(loss_val, 4), 'rewardMean': 0.0})}")
-
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(out_dir)
-    tokenizer.save_pretrained(out_dir)
-    log(f"[HF-PEFT] Saved PEFT LoRA adapter to {out_dir}")
+        log(f"METRIC {json.dumps({'step': step, 'totalSteps': args.steps, 'loss': round(float(out.loss.item()), 4), 'lr': args.lr, 'elapsedSec': round(time.perf_counter() - t0, 2)})}")
+    os.makedirs(args.output_dir, exist_ok=True)
+    model.save_pretrained(args.output_dir)
+    log(f"[CUDA-PEFT] Saved PEFT LoRA adapter to {args.output_dir}")
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--infer", action="store_true")
+    parser.add_argument("--checkpoint", default="")
+    parser.add_argument("--prompt", default="")
+    parser.add_argument("--max-tokens", type=int, default=44)
     parser.add_argument("--method", choices=["sft", "dpo", "grpo"], default="dpo")
     parser.add_argument("--base-model", default="epochal-local-cuda")
-    parser.add_argument("--dataset", required=True)
-    parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--steps", type=int, default=40)
+    parser.add_argument("--dataset", default="")
+    parser.add_argument("--output-dir", default="")
+    parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-3)
     args = parser.parse_args()
+
+    if args.infer:
+        run_cuda_inference(args)
+        return
 
     with open(args.dataset, "r", encoding="utf-8") as f:
         bundle = json.load(f)

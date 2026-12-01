@@ -16,6 +16,7 @@ import { createDatabase, type DbHandle } from './db.js';
 import { executeSessionTool, runAgentLoop } from './engine/agent-harness.js';
 import {
   getCudaJob,
+  inferCudaCheckpoint,
   listCudaJobs,
   probeCudaEnvironment,
   startCudaTrainingJob,
@@ -637,6 +638,21 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       lr: parsed.data.lr,
     });
     return reply.status(202).send({ job });
+  });
+
+  const CudaInferSchema = z.object({
+    jobId: z.string().regex(/^cuda-[a-f0-9]{8}$/),
+    prompt: z.string().min(2).max(600),
+    maxTokens: z.number().int().min(8).max(96).optional(),
+  });
+
+  app.post('/api/cuda/infer', async (req, reply) => {
+    const parsed = CudaInferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: { code: 'invalid_input', message: 'Invalid CUDA inference payload' } });
+    }
+    const result = await inferCudaCheckpoint(parsed.data);
+    return { result };
   });
 
   app.addHook('onClose', async () => {

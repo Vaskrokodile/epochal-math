@@ -2,6 +2,7 @@ import type {
   AgentMode,
   AgentStreamEvent,
   CudaEnvironmentStatus,
+  CudaInferResult,
   CudaJobStatus,
   DifficultyLevel,
   EpochId,
@@ -206,6 +207,20 @@ export async function startCudaJob(payload: {
   });
   const data = await parseJson<{ job: CudaJobStatus }>(res);
   return data.job;
+}
+
+export async function inferCudaJob(payload: {
+  jobId: string;
+  prompt: string;
+  maxTokens?: number;
+}): Promise<CudaInferResult> {
+  const res = await fetch('/api/cuda/infer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ result: CudaInferResult }>(res);
+  return data.result;
 }
 
 export async function streamAgentRun(

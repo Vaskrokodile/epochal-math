@@ -80,6 +80,8 @@ export interface DbHandle {
   }) => void;
   searchArchiveFts: (epochId: EpochId, cutoffYear: number, query: string) => string[];
   indexArchiveDoc: (doc: ArchiveDocument) => void;
+  saveCustomEpoch: (epochId: string, publicDefJson: string, vaultJson: string) => void;
+  listCustomEpochs: () => Array<{ epochId: string; publicDefJson: string; vaultJson: string }>;
   close: () => void;
 }
 
@@ -199,6 +201,13 @@ export function createDatabase(dbPath: string): DbHandle {
       session_id TEXT,
       event_type TEXT NOT NULL,
       detail TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS custom_epochs (
+      epoch_id TEXT PRIMARY KEY,
+      public_def_json TEXT NOT NULL,
+      vault_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
 
@@ -600,6 +609,21 @@ export function createDatabase(dbPath: string): DbHandle {
       }
     },
     indexArchiveDoc,
+    saveCustomEpoch(epochId, publicDefJson, vaultJson) {
+      db.prepare(
+        `INSERT OR REPLACE INTO custom_epochs (epoch_id, public_def_json, vault_json, created_at) VALUES (?, ?, ?, ?)`,
+      ).run(epochId, publicDefJson, vaultJson, new Date().toISOString());
+    },
+    listCustomEpochs() {
+      const rows = db
+        .prepare(`SELECT epoch_id, public_def_json, vault_json FROM custom_epochs ORDER BY created_at ASC`)
+        .all() as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        epochId: String(r.epoch_id),
+        publicDefJson: String(r.public_def_json),
+        vaultJson: String(r.vault_json),
+      }));
+    },
     close() {
       db.close();
     },

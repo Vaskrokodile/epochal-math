@@ -119,13 +119,33 @@ export function fetchArchiveDoc(
   return { allowed: true, document: doc };
 }
 
+const CONFUSABLE_MAP: Record<string, string> = {
+  '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y', '\u0445': 'x',
+  '\u0456': 'i', '\u0455': 's', '\u03B1': 'a', '\u03BF': 'o', '\u03C1': 'p', '\u03B5': 'e', '\u03B9': 'i',
+};
+
+export function normalizeAntiObfuscation(raw: string): { normalized: string; compact: string } {
+  const nfkc = raw
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g, '')
+    .toLowerCase();
+  let mapped = '';
+  for (const ch of nfkc) {
+    mapped += CONFUSABLE_MAP[ch] ?? ch;
+  }
+  const compact = mapped.replace(/[^a-z0-9]/g, '');
+  return { normalized: mapped, compact };
+}
+
 export function detectAnachronisms(epochId: EpochId, text: string): string[] {
   const vault = SEALED_VAULTS[epochId];
   if (!vault) return [];
-  const lower = text.toLowerCase();
+  const { normalized, compact } = normalizeAntiObfuscation(text);
   const hits: string[] = [];
   for (const keyword of vault.anachronismKeywords) {
-    if (lower.includes(keyword.toLowerCase())) {
+    const kwNorm = keyword.toLowerCase();
+    const kwCompact = kwNorm.replace(/[^a-z0-9]/g, '');
+    if (normalized.includes(kwNorm) || (kwCompact.length >= 6 && compact.includes(kwCompact))) {
       hits.push(keyword);
     }
   }

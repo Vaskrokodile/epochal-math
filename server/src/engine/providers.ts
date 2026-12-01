@@ -22,10 +22,21 @@ export interface ToolSchemaSpec {
 
 export function validateProviderUrl(rawUrl: string): string {
   const url = new URL(rawUrl);
-  const isLocal = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isLocal = host === '127.0.0.1' || host === 'localhost';
+  const isBlockedMetadataOrPrivate =
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host.startsWith('::ffff:') ||
+    host === 'metadata.google.internal' ||
+    /^\d+$/.test(host) ||
+    /^0x[0-9a-f]+$/i.test(host) ||
+    /^(10\.|127\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.)/.test(host);
+
   if (url.protocol === 'https:') {
-    if (/^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.)/.test(url.hostname)) {
-      throw new Error('Blocked private network URL for LLM provider.');
+    if (isBlockedMetadataOrPrivate) {
+      throw new Error('Blocked private or metadata network URL for LLM provider.');
     }
     return url.toString().replace(/\/+$/, '');
   }

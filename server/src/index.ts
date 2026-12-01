@@ -159,6 +159,22 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
     return { ...def, vaultCommitment: vault.getCommitment(def.id) };
   }
 
+  // Re-hydrate persisted custom epochs from SQLite on boot
+  for (const row of db.listCustomEpochs()) {
+    try {
+      const pubDef = JSON.parse(row.publicDefJson) as Parameters<typeof registerCustomEpoch>[0];
+      const vDef = JSON.parse(row.vaultJson) as Parameters<typeof registerCustomVault>[1];
+      registerCustomEpoch(pubDef);
+      registerCustomVault(row.epochId as EpochId, vDef);
+      vault.sealEpoch(row.epochId as EpochId);
+      for (const doc of pubDef.primarySources ?? []) {
+        db.indexArchiveDoc(doc);
+      }
+    } catch {
+      // skip malformed persisted row
+    }
+  }
+
   app.get('/api/health', async () => {
     return {
       ok: true,
@@ -226,7 +242,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       isOpenFrontier: d.isOpenFrontier,
     });
 
-    registerCustomVault(epochId, {
+    const vaultPayload = {
       anachronismKeywords: d.anachronismKeywords,
       dossier: {
         epochId,
@@ -245,13 +261,13 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
           },
         ],
         dagNodes: [
-          { id: 'n1', label: 'Pre-Cutoff Problem Brief', kind: 'prerequisite', yearLabel: String(d.year), summary: d.problemStatement.slice(0, 120), x: 80, y: 110 },
-          { id: 'n2', label: 'Custom Breakthrough Pivot', kind: 'pivot', yearLabel: String(d.year), summary: d.reverseEngineerInsight.slice(0, 120), x: 340, y: 110 },
-          { id: 'n3', label: 'Verified Target', kind: 'theorem', yearLabel: String(d.year), summary: d.targetClosedForm, equationLatex: d.equationLatex, x: 580, y: 110 },
+          { id: 'n1', label: 'Pre-Cutoff Problem Brief', kind: 'prerequisite' as const, yearLabel: String(d.year), summary: d.problemStatement.slice(0, 120), x: 80, y: 110 },
+          { id: 'n2', label: 'Custom Breakthrough Pivot', kind: 'pivot' as const, yearLabel: String(d.year), summary: d.reverseEngineerInsight.slice(0, 120), x: 340, y: 110 },
+          { id: 'n3', label: 'Verified Target', kind: 'theorem' as const, yearLabel: String(d.year), summary: d.targetClosedForm, equationLatex: d.equationLatex, x: 580, y: 110 },
         ],
         dagEdges: [
-          { from: 'n1', to: 'n2', relation: 'enables' },
-          { from: 'n2', to: 'n3', relation: 'proves' },
+          { from: 'n1', to: 'n2', relation: 'enables' as const },
+          { from: 'n2', to: 'n3', relation: 'proves' as const },
         ],
         derivationSteps: [
           {
@@ -269,17 +285,19 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       baseTrainingSequences: [
         {
           id: `${slug}-seq-1`,
-          kind: 'historical_derivation',
+          kind: 'historical_derivation' as const,
           title: `${d.title} Custom Derivation`,
           prompt: d.problemStatement,
           completion: `<THOUGHT>${d.reverseEngineerInsight}</THOUGHT>\n<ANSWER>${d.targetClosedForm}</ANSWER>`,
           fullText: '',
         },
       ],
-    });
+    };
 
+    registerCustomVault(epochId, vaultPayload);
     vault.sealEpoch(epochId);
     db.indexArchiveDoc(primaryDoc);
+    db.saveCustomEpoch(epochId, JSON.stringify(customDef), JSON.stringify(vaultPayload));
 
     return reply.status(201).send({ epoch: hydrateEpoch(customDef) });
   });

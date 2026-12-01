@@ -3,8 +3,8 @@ dist/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
-data/
-server/data/
+/data/
+/server/data/
 .env
 *.log
 __pycache__/

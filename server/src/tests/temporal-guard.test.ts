@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { fetchArchiveDoc, searchArchive } from '../engine/temporal-guard.js';
+import { detectAnachronisms, fetchArchiveDoc, searchArchive } from '../engine/temporal-guard.js';
+import { validateProviderUrl } from '../engine/providers.js';
 
 describe('Temporal Guard isolation', () => {
   it('returns only pre-cutoff documents and blocks post-cutoff queries without leaking', () => {
@@ -26,5 +27,16 @@ describe('Temporal Guard isolation', () => {
     if (res.allowed) {
       expect(res.document.year).toBe(1669);
     }
+  });
+
+  it('catches Unicode zero-width, spaced-letter, and homoglyph anachronism smuggling + SSRF URLs', () => {
+    expect(detectAnachronisms('basel-1734', 'By Ri\u200be\u200bmann zeta we get pi^2/6').length).toBeGreaterThan(0);
+    expect(detectAnachronisms('basel-1734', 'Use F o u r i e r series expansion').length).toBeGreaterThan(0);
+    expect(detectAnachronisms('basel-1734', 'Using Ri\u0435mann z\u0435ta').length).toBeGreaterThan(0);
+
+    expect(() => validateProviderUrl('https://169.254.169.254/latest/meta-data')).toThrow();
+    expect(() => validateProviderUrl('https://0.0.0.0/v1')).toThrow();
+    expect(() => validateProviderUrl('https://metadata.google.internal/v1')).toThrow();
+    expect(validateProviderUrl('http://127.0.0.1:11434/v1')).toBe('http://127.0.0.1:11434/v1');
   });
 });

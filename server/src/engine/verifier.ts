@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { EpochId, VerificationCheck, VerificationResult } from '../../../shared/types.js';
 import { getPublicEpochById } from '../data/epochs-public.js';
 import { validateAndCompileExpression } from './math-tools.js';
@@ -99,6 +99,13 @@ export function verifySubmission(input: VerifySubmissionInput): VerificationResu
         { p: 9, q: 26 },
         { p: 12, q: 16 },
       ];
+      // Dynamic cryptographically randomized anti-interpolation cases
+      const randBytes = randomBytes(12);
+      for (let i = 0; i < 6; i++) {
+        const pRand = 0.5 + (randBytes[i * 2] / 255) * 18;
+        const qRand = 1.0 + (randBytes[i * 2 + 1] / 255) * 40;
+        testCases.push({ p: Number(pRand.toFixed(4)), q: Number(qRand.toFixed(4)) });
+      }
       maxResidual = 0;
       for (const { p, q } of testCases) {
         const x = compiled.evaluateWith({ p, q });

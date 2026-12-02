@@ -22,6 +22,7 @@ import {
   startCudaTrainingJob,
 } from './engine/cuda-bridge.js';
 import { getRustEngineStatus, rustWorker } from './engine/rust-accel.js';
+import { synthesizeMathSimulationDataset } from './engine/dataset-synthesizer.js';
 import { runRedTeamAudit } from './engine/red-team.js';
 import { VaultManager } from './engine/vault.js';
 import { verifySubmission } from './engine/verifier.js';
@@ -595,6 +596,38 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<ServerBu
       return reply.status(404).send({ error: { code: 'not_found', message: res.error ?? 'Not found' } });
     }
     return { locked: false, corpus: res.corpus };
+  });
+
+  // Frontier Simulation-to-Dataset Export (Agentic Multi-Turn SFT, Contrastive DPO, PRM, GRPO)
+  app.get('/api/sessions/:id/dataset-export', async (req, reply) => {
+    const id = (req.params as { id?: string }).id ?? '';
+    const format = String((req.query as { format?: string }).format ?? 'bundle');
+    const session = db.getSession(id);
+    if (!session) return reply.status(404).send({ error: { code: 'not_found', message: 'Session not found' } });
+    if (!session.unlocked) {
+      return reply.status(423).send({
+        locked: true,
+        error: { code: 'vault_locked', message: 'Session must be solved & unlocked before exporting its simulation dataset.' },
+      });
+    }
+    const dataset = synthesizeMathSimulationDataset(db, vault, id);
+    if (format === 'agentic-sft') {
+      reply.header('Content-Type', 'application/jsonl; charset=utf-8');
+      return dataset.agenticSft.map((row) => JSON.stringify(row)).join('\n');
+    }
+    if (format === 'dpo') {
+      reply.header('Content-Type', 'application/jsonl; charset=utf-8');
+      return dataset.dpoPairs.map((row) => JSON.stringify(row)).join('\n');
+    }
+    if (format === 'prm') {
+      reply.header('Content-Type', 'application/jsonl; charset=utf-8');
+      return dataset.prmSteps.map((row) => JSON.stringify(row)).join('\n');
+    }
+    if (format === 'grpo') {
+      reply.header('Content-Type', 'application/jsonl; charset=utf-8');
+      return dataset.grpoTasks.map((row) => JSON.stringify(row)).join('\n');
+    }
+    return { dataset };
   });
 
   // Local CUDA PyTorch / PEFT / TRL Trainer Endpoints

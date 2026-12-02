@@ -18,11 +18,11 @@ describe('Epochal Math v2.0 API, Temporal Locks, Isomorphs & Vault Lifecycle', (
     await bundle.app.close();
   });
 
-  it('exposes all 10 epochs without ever leaking sealed dossiers', async () => {
+  it('exposes all 14 epochs without ever leaking sealed dossiers', async () => {
     const res = await bundle.app.inject({ method: 'GET', url: '/api/epochs' });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { epochs: Array<{ id: string; vaultCommitment: { sha256: string } }> };
-    expect(body.epochs).toHaveLength(10);
+    expect(body.epochs).toHaveLength(14);
     expect(res.body).not.toContain('cognitiveLeap');
     expect(res.body).not.toContain('derivationSteps');
     expect(body.epochs[0].vaultCommitment.sha256).toHaveLength(64);

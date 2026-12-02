@@ -1,5 +1,6 @@
 import type { EpochId, ReverseEngineerDossier, TrainingSequence } from '../../../shared/types.js';
 import { EXTRA_SEALED_VAULTS } from './vaults-extra.js';
+import { WAVE3_SEALED_VAULTS } from './vaults-wave3.js';
 
 export interface SealedEpochVault {
   dossier: ReverseEngineerDossier;
@@ -867,6 +868,7 @@ const CORE_SEALED_VAULTS: Record<string, SealedEpochVault> = {
 export const SEALED_VAULTS: Record<string, SealedEpochVault> = {
   ...CORE_SEALED_VAULTS,
   ...EXTRA_SEALED_VAULTS,
+  ...WAVE3_SEALED_VAULTS,
 };
 
 export function registerCustomVault(epochId: EpochId, vault: SealedEpochVault): void {

@@ -35,6 +35,9 @@ class RustWorkerClient {
 
     const child = spawn(BIN_PATH, [], { stdio: ['pipe', 'pipe', 'pipe'] });
     child.unref();
+    (child.stdin as unknown as { unref?: () => void }).unref?.();
+    (child.stdout as unknown as { unref?: () => void }).unref?.();
+    (child.stderr as unknown as { unref?: () => void }).unref?.();
     child.stdout.on('data', (chunk: Buffer) => {
       this.buffer += chunk.toString('utf8');
       let nl = this.buffer.indexOf('\n');

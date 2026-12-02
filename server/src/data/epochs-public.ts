@@ -5,6 +5,7 @@ import {
   EXTRA_EPOCHS_PUBLIC,
   EXTRA_POST_CUTOFF_SENTINELS,
 } from './epochs-extra.js';
+import { WAVE3_EPOCHS_PUBLIC, WAVE3_POST_CUTOFF_SENTINELS } from './epochs-wave3.js';
 
 export interface PostCutoffSentinel {
   id: string;
@@ -475,6 +476,7 @@ export const POST_CUTOFF_SENTINELS: PostCutoffSentinel[] = [
     keywords: ['1798', '1808', '1849', '1859', '1896', 'legendre', 'riemann', 'chebyshev', 'hadamard'],
   },
   ...EXTRA_POST_CUTOFF_SENTINELS,
+  ...WAVE3_POST_CUTOFF_SENTINELS,
 ];
 
 export const EPOCHS_PUBLIC: EpochPublicDefinition[] = [
@@ -485,6 +487,11 @@ export const EPOCHS_PUBLIC: EpochPublicDefinition[] = [
     eraCapabilities: getEraCapabilities(ep.year),
   })),
   ...EXTRA_EPOCHS_PUBLIC.map((ep) => ({
+    ...ep,
+    peers: getPeersForEpoch(ep.id),
+    eraCapabilities: getEraCapabilities(ep.year),
+  })),
+  ...WAVE3_EPOCHS_PUBLIC.map((ep) => ({
     ...ep,
     peers: getPeersForEpoch(ep.id),
     eraCapabilities: getEraCapabilities(ep.year),

@@ -411,6 +411,95 @@ export function verifySubmission(input: VerifySubmissionInput): VerificationResu
         ? 'Constructs an anti-diagonal element differing from row n at coordinate n.'
         : 'Explain the explicit diagonal construction differing from every listed element.',
     });
+  } else if (input.epochId === 'stirling-1730') {
+    const targetExpr = iso ? 'n * log(n) - n + 0.5 * log(2 * pi * n)' : 'sqrt(2 * pi * n) * (n / e)^n';
+    let okAll = false;
+    try {
+      const a = validateAndCompileExpression(closedForm, ['n']);
+      const b = validateAndCompileExpression(targetExpr, ['n']);
+      const pts = [3, 5, 8, 12, 17];
+      okAll = pts.every((n) => {
+        const va = a.evaluateWith({ n });
+        const vb = b.evaluateWith({ n });
+        return Number.isFinite(va) && Math.abs(va - vb) / Math.max(1, Math.abs(vb)) < 1e-6;
+      });
+    } catch {
+      okAll = false;
+    }
+    checks.push({
+      name: iso ? 'Log-factorial asymptotic match' : 'Asymptotic factorial match sqrt(2*pi*n)*(n/e)^n',
+      passed: okAll && /\bpi\b/i.test(closedForm),
+      detail: okAll ? 'Matched Stirling asymptotic scaling across multi-point n grid.' : `Expected formula equivalent to ${targetExpr}.`,
+    });
+    checks.push({
+      name: 'Pre-1730 Wallis product justification',
+      passed: /(wallis|product|ratio|cancel|moivre)/i.test(proofSummary) && proofSummary.length >= 25,
+      detail: 'Must justify C = sqrt(2*pi) via Wallis’s product or central binomials.',
+    });
+  } else if (input.epochId === 'fourier-heat-1807') {
+    let okAll = false;
+    try {
+      const a = validateAndCompileExpression(closedForm, ['k']);
+      const b = validateAndCompileExpression('4 / (pi * (2 * k - 1))', ['k']);
+      okAll = [1, 2, 3, 5, 9].every((k) => {
+        const va = a.evaluateWith({ k });
+        const vb = b.evaluateWith({ k });
+        return Number.isFinite(va) && Math.abs(va - vb) < 1e-8;
+      });
+    } catch {
+      okAll = false;
+    }
+    checks.push({
+      name: 'Odd-harmonic coefficient match 4 / (pi * (2*k - 1))',
+      passed: okAll && /\bpi\b/i.test(closedForm),
+      detail: okAll ? 'Matched exact square-wave harmonic decay across k = 1..9.' : 'Expected 4 / (pi * (2 * k - 1)).',
+    });
+    checks.push({
+      name: 'Pre-1807 orthogonality justification',
+      passed: /(orthogonal|sin|integral|euler|odd|cos)/i.test(proofSummary) && proofSummary.length >= 25,
+      detail: 'Must justify via Euler’s sine orthogonality integral.',
+    });
+  } else if (input.epochId === 'cauchy-residue-1825') {
+    let ok = false;
+    try {
+      const val = validateAndCompileExpression(closedForm).evaluateWith({});
+      ok = Number.isFinite(val) && Math.abs(val - 2 * Math.PI) < 1e-9;
+    } catch {
+      ok = false;
+    }
+    checks.push({
+      name: 'Exact contour magnitude 2 * pi',
+      passed: ok && /\bpi\b/i.test(closedForm),
+      detail: ok ? 'Matches exact magnitude 2*pi within 1e-9.' : 'Expected exact symbolic 2 * pi.',
+    });
+    checks.push({
+      name: 'Pre-1825 polar parameterization proof',
+      passed: /(theta|e\^|circle|radius|dz|polar|cancel)/i.test(proofSummary) && proofSummary.length >= 25,
+      detail: 'Must derive dz/z = i dtheta via z = R e^(i theta).',
+    });
+  } else if (input.epochId === 'shannon-entropy-1948') {
+    let okAll = false;
+    try {
+      const a = validateAndCompileExpression(closedForm, ['p']);
+      const b = validateAndCompileExpression('-p * log(p) / log(2) - (1 - p) * log(1 - p) / log(2)', ['p']);
+      okAll = [0.1, 0.25, 0.5, 0.73, 0.9].every((p) => {
+        const va = a.evaluateWith({ p });
+        const vb = b.evaluateWith({ p });
+        return Number.isFinite(va) && Math.abs(va - vb) < 1e-8;
+      });
+    } catch {
+      okAll = false;
+    }
+    checks.push({
+      name: 'Exact binary channel entropy H(p) in bits',
+      passed: okAll && /\bp\b/.test(closedForm),
+      detail: okAll ? 'Matched exact binary entropy across p in (0, 1).' : 'Expected -p * log(p)/log(2) - (1-p)*log(1-p)/log(2).',
+    });
+    checks.push({
+      name: 'Pre-1948 additivity / Hartley justification',
+      passed: /(hartley|additiv|log|expectation|surprise|bit)/i.test(proofSummary) && proofSummary.length >= 25,
+      detail: 'Must justify logarithmic surprise and expectation over (p, 1-p).',
+    });
   } else {
     // Custom / Open Frontier Epoch verification
     const customEpoch = getPublicEpochById(input.epochId);

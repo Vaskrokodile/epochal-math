@@ -601,6 +601,34 @@ export function WebGPUTrainerStudio({
                     <DownloadSimple size={13} />
                     <span>DPO .jsonl</span>
                   </button>
+                  {selectedSessionIds[0] && (
+                    <>
+                      <a
+                        href={`/api/sessions/${encodeURIComponent(selectedSessionIds[0])}/dataset-export?format=agentic-sft`}
+                        download="epochal-agentic-sft.jsonl"
+                        className="flex h-8 items-center gap-1.5 rounded border border-accent/40 bg-accent/5 px-2.5 font-mono text-xs text-accent hover:border-accent"
+                      >
+                        <DownloadSimple size={13} />
+                        <span>Agentic SFT</span>
+                      </a>
+                      <a
+                        href={`/api/sessions/${encodeURIComponent(selectedSessionIds[0])}/dataset-export?format=prm`}
+                        download="epochal-sim-prm.jsonl"
+                        className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink"
+                      >
+                        <DownloadSimple size={13} />
+                        <span>Sim PRM</span>
+                      </a>
+                      <a
+                        href={`/api/sessions/${encodeURIComponent(selectedSessionIds[0])}/dataset-export?format=grpo`}
+                        download="epochal-grpo-tasks.jsonl"
+                        className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink"
+                      >
+                        <DownloadSimple size={13} />
+                        <span>GRPO Tasks</span>
+                      </a>
+                    </>
+                  )}
                   {summary && (
                     <button type="button" onClick={() => downloadFile('epochal-checkpoint.json', JSON.stringify(summary.checkpoint, null, 2), 'application/json')} className="flex h-8 items-center gap-1.5 rounded border border-line bg-bg px-2.5 font-mono text-xs text-ink-soft hover:border-ink hover:text-ink">
                       <DownloadSimple size={13} />

@@ -207,7 +207,9 @@ def run_local_cuda_training(args, bundle):
         lora_rank=args.lora_rank,
     ).to(device)
     total_params = sum(p.numel() for p in model.parameters())
-    log(f"[CUDA-TRAINER] Model params: {total_params:,} (CUDA FP32 + LoRA r={args.lora_rank})")
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    log(f"[CUDA-TRAINER] Model params: {total_params:,} (CUDA {'BF16-AMP' if use_bf16 else 'FP32'} + LoRA r={args.lora_rank})")
 
     # Snapshot untrained base policy for frozen pi_ref & Base-vs-LoRA A/B inference!
     base_snapshot = copy.deepcopy(model.state_dict())
@@ -254,20 +256,28 @@ def run_local_cuda_training(args, bundle):
     last_win_rate = 0.0
     last_margin = 0.0
 
+    warmup_steps = max(1, int(args.steps * 0.15))
+    tokens_processed = 0
     for step in range(1, args.steps + 1):
         optimizer.zero_grad(set_to_none=True)
-        lr_cur = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * step / max(1, args.steps))))
+        if step <= warmup_steps:
+            lr_cur = args.lr * (step / warmup_steps)
+        else:
+            prog = (step - warmup_steps) / max(1, args.steps - warmup_steps)
+            lr_cur = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in optimizer.param_groups:
             pg["lr"] = lr_cur
 
-        # Prompt-masked SFT loss
+        # Prompt-masked SFT loss with AMP bf16 on Ampere+ GPUs
         sft_loss = torch.tensor(0.0, device=device)
-        for full_t, p_len, _, _ in train_items:
-            inp = full_t[:, :-1]
-            tgt = full_t[:, 1:].clone()
-            tgt[:, : max(0, p_len - 1)] = 0
-            logits = model(inp)
-            sft_loss = sft_loss + F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=0)
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+            for full_t, p_len, _, _ in train_items:
+                inp = full_t[:, :-1]
+                tgt = full_t[:, 1:].clone()
+                tgt[:, : max(0, p_len - 1)] = 0
+                logits = model(inp)
+                sft_loss = sft_loss + F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=0)
+                tokens_processed += int(inp.numel())
         sft_loss = sft_loss / max(1, len(train_items))
 
         total_loss = sft_loss
@@ -345,6 +355,7 @@ def run_local_cuda_training(args, bundle):
                     val_loss += float(-seq_logprob(model, v_t, vp_len).item())
                 val_loss /= max(1, len(val_items))
             elapsed = max(0.001, time.perf_counter() - t0)
+            vram_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1) if torch.cuda.is_available() else 0.0
             payload = {
                 "step": step,
                 "totalSteps": args.steps,
@@ -354,6 +365,9 @@ def run_local_cuda_training(args, bundle):
                 "dpoWinRate": last_win_rate,
                 "dpoMargin": last_margin,
                 "lr": round(lr_cur, 5),
+                "tokensPerSec": int(tokens_processed / elapsed),
+                "peakVramMb": vram_mb,
+                "precision": "bf16" if use_bf16 else "fp32",
                 "elapsedSec": round(elapsed, 2),
             }
             log(f"METRIC {json.dumps(payload)}")

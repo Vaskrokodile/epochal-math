@@ -377,6 +377,7 @@ def main() -> None:
     parser.add_argument("--report-json", default="E:/epochal-math/data/cuda-runs/mathfactory-25m-epochal/experiment_report.json")
     parser.add_argument("--resume", action="store_true", help="Resume full weights + tokenizer from --output-ckpt")
     parser.add_argument("--reset-decay-bias", action="store_true", help="Re-initialize DeltaNet multi-timescale forget biases")
+    parser.add_argument("--fresh-seeds", type=int, default=0, help="Extra fresh procedural seeds to expand training pool (strictly disjoint from seed=42 eval)")
     parser.add_argument("--api", default="http://127.0.0.1:4100")
     args = parser.parse_args()
 
@@ -392,7 +393,26 @@ def main() -> None:
     log(f"Device: {device} ({dev_name}) | Precision: {'BF16-AMP' if use_bf16 else 'FP32'} | VRAM cap: {int(args.vram_cap*100)}%")
 
     # 1. Build multi-tier verified curriculum + live Epochal 14 harvest
+    #    Keep seed=42 eval_unseen strictly frozen & disjoint for apples-to-apples comparison!
     curriculum = build_full_curriculum(seed=42, api_base=args.api)
+    if args.fresh_seeds > 0:
+        eval_prompts = {
+            it["prompt"]
+            for items in curriculum["eval_unseen"].values()
+            for it in items
+        }
+        seen_train = {it["prompt"] for it in curriculum["train"]}
+        added = 0
+        for s_idx in range(1, args.fresh_seeds + 1):
+            extra = build_full_curriculum(seed=1000 * s_idx + 42, api_base=args.api)
+            for it in extra["train"]:
+                p = it["prompt"]
+                if p not in eval_prompts and (it["tier"] == "epochal_14" or p not in seen_train):
+                    curriculum["train"].append(it)
+                    seen_train.add(p)
+                    added += 1
+        random.Random(999).shuffle(curriculum["train"])
+        log(f"Expanded training pool with {args.fresh_seeds} fresh procedural seeds -> +{added:,} strictly test-disjoint derivations (total={len(curriculum['train']):,})")
     all_texts = [x["fullText"] for x in curriculum["train"]] + [
         f"<PROMPT>{p['prompt']}\n{p['chosen']}\n{p['rejected']}" for p in curriculum["dpo"]
     ]

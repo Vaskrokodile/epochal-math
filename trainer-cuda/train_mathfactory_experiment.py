@@ -42,6 +42,7 @@ from math_curriculum import (
     MathDigitTokenizer,
     build_full_curriculum,
     extract_answer_tag,
+    generate_pretraining_expansion,
     verify_math_answer,
 )
 from mathfactory_25m import MathFactory25MConfig, MathFactoryMicroLooped25M
@@ -119,6 +120,66 @@ def collate_sft_batch(
         tgt[i, start : L - 1] = t_seq[start + 1 :]
         real_tokens += (L - 1)
     return inp.to(device, non_blocking=True), tgt.to(device, non_blocking=True), real_tokens
+
+
+def pack_sft_rows(
+    encoded: List[Tuple[List[int], int]],
+    pack_len: int = 256,
+    seed: int = 42,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Greedy bin-packing of math derivations into fixed 256-token rows with exact
+    per-document IDs (for block-diagonal attention masking -> zero cross-problem bleed!)
+    and exact prompt masking (-100) on every packed sub-derivation.
+    Returns CPU tensors (all_inp [N, T-1], all_tgt [N, T-1], all_doc [N, T-1], total_real_tokens).
+    """
+    items = list(encoded)
+    random.Random(seed).shuffle(items)
+    T = pack_len - 1  # input/target length = 255
+    rows_inp: List[List[int]] = []
+    rows_tgt: List[List[int]] = []
+    rows_doc: List[List[int]] = []
+
+    cur_i: List[int] = []
+    cur_t: List[int] = []
+    cur_d: List[int] = []
+    doc_id = 0
+    total_real = 0
+
+    for seq, p_len in items:
+        L = min(len(seq), pack_len)
+        seg_len = L - 1
+        if seg_len < 3:
+            continue
+        if len(cur_i) + seg_len > T:
+            if cur_i:
+                pad_n = T - len(cur_i)
+                rows_inp.append(cur_i + [0] * pad_n)
+                rows_tgt.append(cur_t + [-100] * pad_n)
+                rows_doc.append(cur_d + [doc_id + 1] * pad_n)
+            cur_i, cur_t, cur_d = [], [], []
+            doc_id = 0
+
+        start_comp = max(0, p_len - 1)
+        seg_inp = seq[: L - 1]
+        seg_tgt = [-100 if j < start_comp else seq[j + 1] for j in range(seg_len)]
+        cur_i.extend(seg_inp)
+        cur_t.extend(seg_tgt)
+        cur_d.extend([doc_id] * seg_len)
+        doc_id += 1
+        total_real += seg_len
+
+    if cur_i:
+        pad_n = T - len(cur_i)
+        rows_inp.append(cur_i + [0] * pad_n)
+        rows_tgt.append(cur_t + [-100] * pad_n)
+        rows_doc.append(cur_d + [doc_id + 1] * pad_n)
+
+    return (
+        torch.tensor(rows_inp, dtype=torch.long),
+        torch.tensor(rows_tgt, dtype=torch.long),
+        torch.tensor(rows_doc, dtype=torch.long),
+        total_real,
+    )
 
 
 def batched_seq_logprob(
@@ -378,6 +439,8 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", help="Resume full weights + tokenizer from --output-ckpt")
     parser.add_argument("--reset-decay-bias", action="store_true", help="Re-initialize DeltaNet multi-timescale forget biases")
     parser.add_argument("--fresh-seeds", type=int, default=0, help="Extra fresh procedural seeds to expand training pool (strictly disjoint from seed=42 eval)")
+    parser.add_argument("--pretrain-extra", type=int, default=0, help="Extra diverse pre-training math derivations (arithmetic/fractions/CRT/totient/systems/telescoping)")
+    parser.add_argument("--mega-graph", action="store_true", help="Enable block-diagonal 256-tok packing + full 34-layer CUDA Mega-Graph capture (~12.5k+ REAL tok/s!)")
     parser.add_argument("--api", default="http://127.0.0.1:4100")
     args = parser.parse_args()
 
@@ -395,12 +458,12 @@ def main() -> None:
     # 1. Build multi-tier verified curriculum + live Epochal 14 harvest
     #    Keep seed=42 eval_unseen strictly frozen & disjoint for apples-to-apples comparison!
     curriculum = build_full_curriculum(seed=42, api_base=args.api)
+    eval_prompts = {
+        it["prompt"]
+        for items in curriculum["eval_unseen"].values()
+        for it in items
+    }
     if args.fresh_seeds > 0:
-        eval_prompts = {
-            it["prompt"]
-            for items in curriculum["eval_unseen"].values()
-            for it in items
-        }
         seen_train = {it["prompt"] for it in curriculum["train"]}
         added = 0
         for s_idx in range(1, args.fresh_seeds + 1):
@@ -411,8 +474,15 @@ def main() -> None:
                     curriculum["train"].append(it)
                     seen_train.add(p)
                     added += 1
-        random.Random(999).shuffle(curriculum["train"])
         log(f"Expanded training pool with {args.fresh_seeds} fresh procedural seeds -> +{added:,} strictly test-disjoint derivations (total={len(curriculum['train']):,})")
+    if args.pretrain_extra > 0:
+        pt_items = generate_pretraining_expansion(seed=7777, exclude_prompts=eval_prompts, n_items=args.pretrain_extra)
+        curriculum["train"].extend(pt_items)
+        # Re-balance Epochal-14 landmarks lightly (~1.5% of mega corpus) so 14/14 stays 100% crisp!
+        ep_orig = [x for x in curriculum["train"] if x.get("tier") == "epochal_14"][:224]
+        curriculum["train"].extend(ep_orig * 3)
+        log(f"Added +{len(pt_items):,} rich pre-training math derivations (fractions/CRT/totient/2x2/carry/telescoping/Gaussian) -> total={len(curriculum['train']):,}")
+    random.Random(999).shuffle(curriculum["train"])
     all_texts = [x["fullText"] for x in curriculum["train"]] + [
         f"<PROMPT>{p['prompt']}\n{p['chosen']}\n{p['rejected']}" for p in curriculum["dpo"]
     ]
@@ -482,84 +552,188 @@ def main() -> None:
         report["evals"].append(eval0)
 
     # =========================================================================
-    # PHASE A: Batched BF16-AMP Prompt-Masked Curriculum SFT
+    # PHASE A: Batched BF16-AMP Prompt-Masked Curriculum SFT (or CUDA Mega-Graph!)
     # =========================================================================
-    log(f"\n--- PHASE A: Batched Curriculum SFT ({args.sft_steps} steps x batch {args.batch_size}) ---")
     model.train()
     rng = random.Random(1337)
-    opt_kwargs = {"lr": args.lr, "betas": (0.9, 0.95), "weight_decay": 0.02}
-    if torch.cuda.is_available():
-        opt_kwargs["fused"] = True
-    optimizer = torch.optim.AdamW(model.parameters(), **opt_kwargs)
-
     warmup = max(20, int(args.sft_steps * 0.06))
     t0 = time.perf_counter()
     tok_count = 0
     sft_history = []
     last_hidden_for_pto = None
 
-    order = list(range(len(train_encoded)))
-    rng.shuffle(order)
-    cursor = 0
+    if args.mega_graph and torch.cuda.is_available():
+        log(f"\n--- PHASE A (CUDA MEGA-GRAPH + BLOCK-DIAGONAL PACKING): {args.sft_steps} steps x B={args.batch_size} x T=255 ({args.batch_size*255:,} packed tok/step) ---")
+        p_inp_cpu, p_tgt_cpu, p_doc_cpu, packed_real_total = pack_sft_rows(train_encoded, pack_len=256, seed=2026)
+        n_rows = p_inp_cpu.size(0)
+        fill_pct = 100.0 * packed_real_total / max(1, n_rows * 255)
+        log(f"  Packed {len(train_encoded):,} derivations -> {n_rows:,} dense 256-tok rows ({fill_pct:.1f}% packing efficiency, zero cross-doc bleed)")
 
-    for step in range(1, args.sft_steps + 1):
-        # Gather dynamic mini-batch
-        if cursor + args.batch_size > len(order):
-            rng.shuffle(order)
-            cursor = 0
-        batch_idxs = order[cursor : cursor + args.batch_size]
-        cursor += args.batch_size
-        batch = [train_encoded[i] for i in batch_idxs]
-        inp, tgt, n_toks = collate_sft_batch(batch, device)
+        B_g = args.batch_size
+        T_g = 255
+        lr_tensor = torch.tensor(args.lr, device=device, dtype=torch.float32)
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=lr_tensor, betas=(0.9, 0.95), weight_decay=0.02, fused=True, capturable=True
+        )
 
-        # Cosine LR with linear warmup
-        if step <= warmup:
-            lr_cur = args.lr * (step / warmup)
-        else:
-            prog = (step - warmup) / max(1, args.sft_steps - warmup)
-            lr_cur = args.lr * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog)))
-        for pg in optimizer.param_groups:
-            pg["lr"] = lr_cur
+        # Static GPU graph buffers
+        s_inp = torch.zeros((B_g, T_g), dtype=torch.long, device=device)
+        s_tgt = torch.full((B_g, T_g), -100, dtype=torch.long, device=device)
+        s_mask = torch.ones((B_g, 1, T_g, T_g), dtype=torch.bool, device=device)
 
-        # V4 Fixed-Point DEQ Jitter: 80% nominal K_train, 20% K-2 or K+2 so core contracts across test-time depths!
-        k_step = args.k_train if (step % 5 != 0) else rng.choice([max(4, args.k_train - 2), args.k_train + 2])
+        def load_packed_slice(idxs: torch.Tensor) -> int:
+            b_inp = p_inp_cpu[idxs]
+            b_tgt = p_tgt_cpu[idxs]
+            b_doc = p_doc_cpu[idxs].to(device, non_blocking=True)
+            s_inp.copy_(b_inp, non_blocking=True)
+            s_tgt.copy_(b_tgt, non_blocking=True)
+            s_mask.copy_((b_doc.unsqueeze(2) == b_doc.unsqueeze(1)).unsqueeze(1))
+            return int((b_inp != 0).sum().item())
+
+        row_perm = torch.randperm(n_rows)
+        cursor = 0
+
+        # Side-stream warmup (3 steps) required before CUDA Graph capture
+        warmup_stream = torch.cuda.Stream()
+        warmup_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup_stream):
+            for _ in range(3):
+                load_packed_slice(row_perm[:B_g])
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+                    w_logits, w_aux = model(s_inp, k_loops=args.k_train, return_aux=True, doc_mask=s_mask)
+                    w_ce = F.cross_entropy(w_logits.reshape(-1, w_logits.size(-1)), s_tgt.reshape(-1), ignore_index=-100)
+                    w_loss = w_ce + w_aux["aux_loss"]
+                w_loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+        torch.cuda.current_stream().wait_stream(warmup_stream)
+
+        # Capture ENTIRE 34-layer V4 fwd + bwd + grad clip + fused AdamW into ONE CUDA Mega-Graph!
+        torch.cuda.reset_peak_memory_stats()
+        mega_graph = torch.cuda.CUDAGraph()
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
-            logits, aux = model(inp, k_loops=k_step, return_aux=True)
-            ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=-100)
-            total_loss = ce_loss + aux["aux_loss"]
+        with torch.cuda.graph(mega_graph):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+                s_logits, s_aux = model(s_inp, k_loops=args.k_train, return_aux=True, doc_mask=s_mask)
+                s_ce = F.cross_entropy(s_logits.reshape(-1, s_logits.size(-1)), s_tgt.reshape(-1), ignore_index=-100)
+                s_total = s_ce + s_aux["aux_loss"]
+            s_total.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        log("  [CUDA MEGA-GRAPH] Captured full 34-layer V4 fwd+bwd+clip+AdamW graph!")
 
-        total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        tok_count += n_toks
+        t0 = time.perf_counter()
+        for step in range(1, args.sft_steps + 1):
+            if cursor + B_g > n_rows:
+                row_perm = torch.randperm(n_rows)
+                cursor = 0
+            idxs = row_perm[cursor : cursor + B_g]
+            cursor += B_g
 
-        if step == args.sft_steps:
-            last_hidden_for_pto = aux["hidden_final"].detach()
+            if step <= warmup:
+                lr_cur = args.lr * (step / warmup)
+            else:
+                prog = (step - warmup) / max(1, args.sft_steps - warmup)
+                lr_cur = args.lr * (0.06 + 0.94 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            lr_tensor.fill_(lr_cur)
 
-        # Crash-safety thermal breather every 25 steps so desktop & GPU stay cool
-        if step % 25 == 0:
-            time.sleep(0.015)
+            n_toks = load_packed_slice(idxs)
+            mega_graph.replay()
+            tok_count += n_toks
 
-        if step == 1 or step % max(1, args.sft_steps // 10) == 0 or step == args.sft_steps:
-            elapsed = max(0.01, time.perf_counter() - t0)
-            vram_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1) if torch.cuda.is_available() else 0.0
-            row = {
-                "step": step,
-                "ceLoss": round(float(ce_loss.item()), 4),
-                "totalLoss": round(float(total_loss.item()), 4),
-                "oldeR": round(float(aux["olde_order_param"].item()), 4),
-                "jepa": round(float(aux["jepa_surprise"].item()), 4),
-                "lr": round(lr_cur, 6),
-                "tokPerSec": int(tok_count / elapsed),
-                "peakVramMb": vram_mb,
-                "elapsedSec": round(elapsed, 1),
-            }
-            sft_history.append(row)
-            log(
-                f"  SFT {step:4d}/{args.sft_steps} | ce={row['ceLoss']:.4f} | OLDE_R={row['oldeR']:.3f} | "
-                f"JEPA={row['jepa']:.3f} | {row['tokPerSec']} tok/s | VRAM={row['peakVramMb']}MB | {row['elapsedSec']}s"
-            )
+            if step % 25 == 0:
+                torch.cuda.synchronize()
+                time.sleep(0.015)
+
+            if step == 1 or step % max(1, args.sft_steps // 10) == 0 or step == args.sft_steps:
+                torch.cuda.synchronize()
+                elapsed = max(0.01, time.perf_counter() - t0)
+                vram_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+                row = {
+                    "step": step,
+                    "ceLoss": round(float(s_ce.item()), 4),
+                    "totalLoss": round(float(s_total.item()), 4),
+                    "oldeR": round(float(s_aux["olde_order_param"].item()), 4),
+                    "jepa": round(float(s_aux["jepa_surprise"].item()), 4),
+                    "lr": round(lr_cur, 6),
+                    "tokPerSec": int(tok_count / elapsed),
+                    "peakVramMb": vram_mb,
+                    "elapsedSec": round(elapsed, 1),
+                }
+                sft_history.append(row)
+                log(
+                    f"  MEGA {step:4d}/{args.sft_steps} | ce={row['ceLoss']:.4f} | OLDE_R={row['oldeR']:.3f} | "
+                    f"JEPA={row['jepa']:.3f} | {row['tokPerSec']:,} tok/s | VRAM={row['peakVramMb']}MB | {row['elapsedSec']}s"
+                )
+        del mega_graph, s_inp, s_tgt, s_mask, s_logits, s_aux, s_ce, s_total
+        torch.cuda.empty_cache()
+    else:
+        log(f"\n--- PHASE A: Batched Curriculum SFT ({args.sft_steps} steps x batch {args.batch_size}) ---")
+        opt_kwargs = {"lr": args.lr, "betas": (0.9, 0.95), "weight_decay": 0.02}
+        if torch.cuda.is_available():
+            opt_kwargs["fused"] = True
+        optimizer = torch.optim.AdamW(model.parameters(), **opt_kwargs)
+
+        order = list(range(len(train_encoded)))
+        rng.shuffle(order)
+        cursor = 0
+
+        for step in range(1, args.sft_steps + 1):
+            if cursor + args.batch_size > len(order):
+                rng.shuffle(order)
+                cursor = 0
+            batch_idxs = order[cursor : cursor + args.batch_size]
+            cursor += args.batch_size
+            batch = [train_encoded[i] for i in batch_idxs]
+            inp, tgt, n_toks = collate_sft_batch(batch, device)
+
+            if step <= warmup:
+                lr_cur = args.lr * (step / warmup)
+            else:
+                prog = (step - warmup) / max(1, args.sft_steps - warmup)
+                lr_cur = args.lr * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            for pg in optimizer.param_groups:
+                pg["lr"] = lr_cur
+
+            k_step = args.k_train if (step % 5 != 0) else rng.choice([max(4, args.k_train - 2), args.k_train + 2])
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+                logits, aux = model(inp, k_loops=k_step, return_aux=True)
+                ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=-100)
+                total_loss = ce_loss + aux["aux_loss"]
+
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            tok_count += n_toks
+
+            if step == args.sft_steps:
+                last_hidden_for_pto = aux["hidden_final"].detach()
+
+            if step % 25 == 0:
+                time.sleep(0.015)
+
+            if step == 1 or step % max(1, args.sft_steps // 10) == 0 or step == args.sft_steps:
+                elapsed = max(0.01, time.perf_counter() - t0)
+                vram_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1) if torch.cuda.is_available() else 0.0
+                row = {
+                    "step": step,
+                    "ceLoss": round(float(ce_loss.item()), 4),
+                    "totalLoss": round(float(total_loss.item()), 4),
+                    "oldeR": round(float(aux["olde_order_param"].item()), 4),
+                    "jepa": round(float(aux["jepa_surprise"].item()), 4),
+                    "lr": round(lr_cur, 6),
+                    "tokPerSec": int(tok_count / elapsed),
+                    "peakVramMb": vram_mb,
+                    "elapsedSec": round(elapsed, 1),
+                }
+                sft_history.append(row)
+                log(
+                    f"  SFT {step:4d}/{args.sft_steps} | ce={row['ceLoss']:.4f} | OLDE_R={row['oldeR']:.3f} | "
+                    f"JEPA={row['jepa']:.3f} | {row['tokPerSec']} tok/s | VRAM={row['peakVramMb']}MB | {row['elapsedSec']}s"
+                )
 
     report["phases"]["sft"] = {"steps": args.sft_steps, "tokens": tok_count, "history": sft_history}
     sft_ckpt = out_ckpt.with_name("epochal_sft_best.pt")

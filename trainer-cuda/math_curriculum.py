@@ -691,6 +691,215 @@ def build_full_curriculum(seed: int = 42, api_base: str = "http://127.0.0.1:4100
     }
 
 
+def _euler_totient(n: int) -> Tuple[int, List[int]]:
+    res = n
+    tmp = n
+    primes = []
+    d = 2
+    while d * d <= tmp:
+        if tmp % d == 0:
+            primes.append(d)
+            while tmp % d == 0:
+                tmp //= d
+            res -= res // d
+        d += 1
+    if tmp > 1:
+        primes.append(tmp)
+        res -= res // tmp
+    return res, primes
+
+
+def generate_pretraining_expansion(
+    seed: int = 7777,
+    exclude_prompts: Optional[set] = None,
+    n_items: int = 36000,
+) -> List[Dict]:
+    """Generate a massive, diverse, machine-verified pre-training math corpus targeting
+    mental arithmetic precision, exact fraction reduction, modular arithmetic, linear systems,
+    combinatorics, telescoping sums, and scaled Gaussian integrals (100% disjoint from eval).
+    """
+    rng = random.Random(seed)
+    blocked = set(exclude_prompts or ())
+    seen = set()
+    out: List[Dict] = []
+
+    kinds = [
+        "mod_arith", "frac_reduce", "exact_div", "column_sub",
+        "sys_2x2", "binom", "totient", "crt_2",
+        "telescoping", "gaussian_scaled", "sum_arith_prog", "power_table",
+    ]
+    primes_small = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31]
+
+    while len(out) < n_items:
+        kind = rng.choice(kinds)
+
+        if kind == "mod_arith":
+            m = rng.choice([3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 17, 19, 23])
+            a = rng.randint(2, 45)
+            b = rng.randint(2, 45)
+            key = ("ma", a, b, m)
+            if key in seen:
+                continue
+            seen.add(key)
+            prod = a * b
+            q, r = divmod(prod, m)
+            prompt = f"Compute ({a} * {b}) mod {m}."
+            thought = f"Multiply {a} * {b} = {prod}. Divide by {m}: {prod} = {q}*{m} + {r}. Remainder = {r}."
+            ans = str(r)
+
+        elif kind == "frac_reduce":
+            a = rng.randint(2, 24)
+            b = rng.randint(2, 15)
+            c = rng.randint(2, 15)
+            key = ("fr", a, b, c)
+            if key in seen:
+                continue
+            seen.add(key)
+            num = a * b
+            frac = Fraction(num, c)
+            ans = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
+            g = math.gcd(num, c)
+            prompt = f"Simplify {a} * ({b}/{c})."
+            thought = f"Multiply numerator: {a} * {b} = {num}, giving {num}/{c}. Divide top and bottom by gcd({num}, {c}) = {g} -> {ans}."
+
+        elif kind == "exact_div":
+            d = rng.randint(2, 29)
+            q = rng.randint(2, 45)
+            n = d * q
+            key = ("ed", n, d)
+            if key in seen:
+                continue
+            seen.add(key)
+            prompt = f"Compute {n} / {d}."
+            thought = f"Check {d} * {q} = {n}. Therefore {n} / {d} = {q}."
+            ans = str(q)
+
+        elif kind == "column_sub":
+            a = rng.randint(100, 999)
+            b = rng.randint(15, a - 1)
+            key = ("cs", a, b)
+            if key in seen:
+                continue
+            seen.add(key)
+            ans_v = a - b
+            o_a, t_a, h_a = a % 10, (a // 10) % 10, a // 100
+            o_b, t_b, h_b = b % 10, (b // 10) % 10, b // 100
+            borrow1 = 1 if o_a < o_b else 0
+            d_o = (o_a + 10 * borrow1) - o_b
+            t_eff = t_a - borrow1
+            borrow2 = 1 if t_eff < t_b else 0
+            d_t = (t_eff + 10 * borrow2) - t_b
+            d_h = (h_a - borrow2) - h_b
+            prompt = f"Subtract {b} from {a} using column digits."
+            thought = f"Ones: {o_a + 10*borrow1} - {o_b} = {d_o} (borrow {borrow1}). Tens: {t_eff + 10*borrow2} - {t_b} = {d_t} (borrow {borrow2}). Hundreds: {h_a - borrow2} - {h_b} = {d_h}. Result = {ans_v}."
+            ans = str(ans_v)
+
+        elif kind == "sys_2x2":
+            x = rng.randint(-12, 20)
+            y = rng.randint(-12, 20)
+            S = x + y
+            D = x - y
+            key = ("s2", S, D)
+            if key in seen:
+                continue
+            seen.add(key)
+            prompt = f"Solve the system x + y = {S} and x - y = {D}."
+            thought = f"Add the equations: 2*x = {S} + ({D}) = {S + D} -> x = {x}. Then y = {S} - ({x}) = {y}."
+            ans = f"x = {x}, y = {y}"
+
+        elif kind == "binom":
+            n = rng.randint(3, 12)
+            k = rng.randint(1, n - 1)
+            key = ("bn", n, k)
+            if key in seen:
+                continue
+            seen.add(key)
+            val = math.comb(n, k)
+            prompt = f"Compute the binomial coefficient C({n}, {k})."
+            thought = f"C({n}, {k}) = {n}! / ({k}! * {n-k}!) = {val}."
+            ans = str(val)
+
+        elif kind == "totient":
+            n = rng.randint(4, 180)
+            key = ("phi", n)
+            if key in seen:
+                continue
+            seen.add(key)
+            phi_n, ps = _euler_totient(n)
+            p_str = ", ".join(str(p) for p in ps)
+            prompt = f"Compute Euler's totient phi({n})."
+            thought = f"Distinct prime factors of {n} are [{p_str}]. Using phi(n) = n * prod (1 - 1/p), phi({n}) = {phi_n}."
+            ans = str(phi_n)
+
+        elif kind == "crt_2":
+            m1, m2 = rng.sample([3, 4, 5, 7, 8, 9, 11], 2)
+            if math.gcd(m1, m2) != 1:
+                continue
+            M = m1 * m2
+            x = rng.randint(0, M - 1)
+            r1, r2 = x % m1, x % m2
+            key = ("crt", r1, m1, r2, m2)
+            if key in seen:
+                continue
+            seen.add(key)
+            prompt = f"Find the smallest non-negative integer x with x = {r1} (mod {m1}) and x = {r2} (mod {m2})."
+            thought = f"Check x = {r1} + {m1}*k mod {m2}: for x = {x}, {x} mod {m1} = {r1} and {x} mod {m2} = {r2} (mod {M})."
+            ans = str(x)
+
+        elif kind == "telescoping":
+            N = rng.randint(2, 60)
+            key = ("tel", N)
+            if key in seen:
+                continue
+            seen.add(key)
+            prompt = f"Evaluate the telescoping sum sum_(k=1..{N}) 1 / (k*(k+1))."
+            thought = f"Partial fractions: 1/(k*(k+1)) = 1/k - 1/(k+1). Summing k=1..{N} cancels interior terms -> 1 - 1/{N+1} = {N}/{N+1}."
+            ans = f"{N}/{N+1}"
+
+        elif kind == "gaussian_scaled":
+            a = rng.randint(1, 25)
+            key = ("gs", a)
+            if key in seen:
+                continue
+            seen.add(key)
+            sa = int(math.isqrt(a))
+            if sa * sa == a:
+                ans = "sqrt(pi)" if sa == 1 else f"sqrt(pi)/{sa}"
+            else:
+                ans = f"sqrt(pi/{a})"
+            prompt = f"Evaluate the scaled Gaussian integral int_(-inf..inf) exp(-{a}*x^2) dx."
+            thought = f"Substitute u = sqrt({a})*x so dx = du/sqrt({a}). Since int exp(-u^2) du = sqrt(pi), integral = sqrt(pi/{a}) = {ans}."
+
+        elif kind == "sum_arith_prog":
+            n = rng.randint(5, 80)
+            key = ("ap", n)
+            if key in seen:
+                continue
+            seen.add(key)
+            val = n * (n + 1) // 2
+            prompt = f"Evaluate Gauss's sum 1 + 2 + ... + {n}."
+            thought = f"Pair terms symmetrically: n*(n+1)/2 = {n}*{n+1}/2 = {n*(n+1)}/2 = {val}."
+            ans = str(val)
+
+        else:
+            b = rng.randint(2, 9)
+            e = rng.randint(2, 6 if b <= 4 else 4)
+            key = ("pw", b, e)
+            if key in seen:
+                continue
+            seen.add(key)
+            val = b ** e
+            prompt = f"Compute {b}^{e}."
+            thought = f"Repeated multiplication: {b}^{e} = {val}."
+            ans = str(val)
+
+        if prompt in blocked:
+            continue
+        out.append(_fmt(prompt, thought, ans, "pretrain_exp"))
+
+    return out
+
+
 def extract_answer_tag(text: str) -> str:
     m = re.search(r"<ANSWER>(.*?)</ANSWER>", text, flags=re.S)
     if m:

@@ -13,6 +13,7 @@ const RUNS_ROOT = path.join(REPO_ROOT, 'data', 'cuda-runs');
 
 const ALLOWED_HF_MODELS = new Set([
   'epochal-local-cuda',
+  'mathfactory-microlooped-25m',
   'HuggingFaceTB/SmolLM2-135M-Instruct',
   'Qwen/Qwen2.5-Math-1.5B-Instruct',
   'Qwen/Qwen2.5-0.5B-Instruct',

@@ -4,8 +4,15 @@
 
 Inspired by [Epochal](https://epochal.com/) for mathematics.
 
-## What's New in v3.0
+## What's New in v3.3
 
+- **MathFactory-MicroLooped-25M V4 Neural Architecture (`trainer-cuda/mathfactory_25m.py` & `npm run train:25m`)**:
+  - Full **25.03M-parameter** PyTorch CUDA `BF16-AMP` implementation of the V4 looped mathematical architecture (`6 physical layers -> 34 effective layers at K=8 / 130 effective layers at K=32` via `Phantom-Grad m=2` truncated IFT).
+  - Includes **Factorized Tied Embedding + PTO Stage-C Eq. 16 Ridge Folding** (0% inference overhead), **3:1 Hybrid Mixers** (`SynapticGatedDeltaNet` + `LatentTreeZHA` with GQA, Partial RoPE & Loop-Shared Static-KV), **Compact WY Reflection (`r=8`)**, **Exact Rank-16 Woodbury Cayley $SO(D)$ Retraction**, **Exact $O(N \cdot r)$ Low-Rank Kuramoto OLDE** ($N=256, r=16, S=4$, 16 associative attractors, Lyapunov energy & order parameter $R(\theta)$), **Multi-Scale Dilated Lattice NCA** (`1,2,4`), **Latent-Space Math-JEPA**, **Uncertainty-Aware Multi-Order N-Gram Prior** (`2,3,4,6`), and **Adversarial Latent Branch Head**.
+  - Trainable directly inside the **Training Studio UI** (`Local CUDA PyTorch -> MathFactory-MicroLooped-25M`) or across all 14 historical epochs chronologically via `npm run train:25m`, complete with Base-vs-Tuned GPU A/B proof evaluation.
+- **Native Rust Accelerator (`rust-core/`)**: Compiled Rust 1.95 persistent stdio JSONL worker accelerating PSLQ integer-relation sweeps, conjecture falsification, anti-homoglyph Unicode temporal scanning, and fast math evaluations with seamless Node.js fallback.
+- **14 Verifiable Historical Epochs (1535–1948)**: Added *Stirling's Factorial Asymptotics* (`1730`), *Fourier's Heat Equation & Orthogonal Series* (`1807`), *Cauchy's Residue Theorem* (`1825`), and *Shannon's Information Entropy* (`1948`) with dedicated interactive breakthrough labs and causal proof DAGs.
+- **Frontier Simulation-to-Dataset Synthesizer**: Extracts multi-turn agentic tool-use traces, counterfactual error-recovery trajectories, on-policy failed-branch DPO negatives, and step-level PRM verification labels directly from live simulations.
 - **Parallel Hypothesis Tree-Search Harness (`tree-search`)**: Spawns competing proof branches (`Naive / Heuristic`, `PSLQ + CAS Discovery`, `Analytical Derivation`), automatically falsifies & prunes dead branches, and harvests real on-policy failed trajectories into SQLite (`harvested_rollouts`) as **on-policy DPO negatives**.
 - **Mathematical Discovery Toolbelt (11 Era-Locked Tools)**:
   - `find_relation` — bounded PSLQ-style integer-relation detector discovering exact combinations over $\{1, \pi, \pi^2, e, \ln 2, \sqrt{2}, \sqrt{3}, \gamma\}$ to $10^{-9}$ precision.
@@ -19,8 +26,8 @@ Inspired by [Epochal](https://epochal.com/) for mathematics.
   - Exact DPO gradient $\beta(1-\sigma(\beta[(\log \pi_\theta(y_w|x) - \log \pi_{\text{ref}}(y_w|x)) - (\log \pi_\theta(y_l|x) - \log \pi_{\text{ref}}(y_l|x))]))$ with a frozen reference policy $\pi_{\text{ref}}$, reporting live `VAL LOSS`, `DPO WIN RATE`, `DPO Margin`, and `Train on Past -> Eval on Held-Out Future` transfer loss.
 - **Local NVIDIA CUDA PyTorch/PEFT/TRL Bridge (`trainer-cuda/train_cuda.py`)**:
   - Switch between **Browser WebGPU** and **Local CUDA PyTorch** directly in the Training Studio.
-  - Runs real GPU-accelerated **Prompt-Masked SFT**, **Exact Bradley-Terry DPO**, and **GRPO** on local NVIDIA GPUs using either `epochal-local-cuda` (1.5M-param CUDA Transformer with LoRA + frozen $\pi_{\text{ref}}$, zero download) or HuggingFace PEFT LoRA models (`SmolLM2-135M`, `Qwen2.5-0.5B`, `Qwen2.5-Math-1.5B`, `DeepSeek-R1-Distill-Qwen-1.5B`).
-- **Headless Benchmark CLI (`npm run bench`)**: Runs all 10 historical epochs headlessly and outputs per-epoch pass rates, tool budgets, harvested DPO counts, and JSON reports.
+  - Runs real GPU-accelerated **Prompt-Masked SFT**, **Exact Bradley-Terry DPO**, and **Verifiable-Reward GRPO** on local NVIDIA GPUs using `MathFactory-MicroLooped-25M` (25.03M V4), `epochal-local-cuda` (1.5M LoRA), or HuggingFace PEFT LoRA models (`SmolLM2-135M`, `Qwen2.5-0.5B`, `Qwen2.5-Math-1.5B`, `DeepSeek-R1-Distill-Qwen-1.5B`), plus real Base-vs-Tuned GPU A/B inference.
+- **Headless Benchmark CLI (`npm run bench`)**: Runs all 14 historical epochs headlessly and outputs per-epoch pass rates, tool budgets, harvested DPO counts, and JSON reports.
 
 ---
 

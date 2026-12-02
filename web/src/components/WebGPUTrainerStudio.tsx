@@ -505,7 +505,8 @@ export function WebGPUTrainerStudio({
                   <div>
                     <label htmlFor="cuda-model" className="block font-mono text-[11px] text-ink-soft">Base Model</label>
                     <select id="cuda-model" value={cudaBaseModel} onChange={(e) => setCudaBaseModel(e.target.value)} className="mt-1 h-9 w-full rounded border border-line bg-bg px-2 font-mono text-xs text-ink">
-                      <option value="epochal-local-cuda">epochal-local-cuda (1.5M CUDA Transformer · Instant)</option>
+                      <option value="mathfactory-microlooped-25m">MathFactory-MicroLooped-25M (25M V4 · OLDE + Cayley + JEPA + PTO)</option>
+                      <option value="epochal-local-cuda">epochal-local-cuda (2M CUDA Transformer · Instant)</option>
                       <option value="HuggingFaceTB/SmolLM2-135M-Instruct">SmolLM2-135M-Instruct (PEFT LoRA)</option>
                       <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen2.5-0.5B-Instruct (PEFT LoRA)</option>
                       <option value="Qwen/Qwen2.5-Math-1.5B-Instruct">Qwen2.5-Math-1.5B-Instruct (PEFT LoRA)</option>
@@ -736,7 +737,9 @@ export function WebGPUTrainerStudio({
                         </div>
                       </div>
 
-                      {activeCudaJob.status === 'completed' && activeCudaJob.baseModel === 'epochal-local-cuda' && (
+                      {activeCudaJob.status === 'completed' &&
+                        (activeCudaJob.baseModel === 'epochal-local-cuda' ||
+                          activeCudaJob.baseModel === 'mathfactory-microlooped-25m') && (
                         <div className="rounded border border-accent/30 bg-bg p-3.5 space-y-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="font-mono text-[11px] font-semibold uppercase text-accent">

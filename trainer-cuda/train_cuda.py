@@ -21,6 +21,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mathfactory_25m import MathFactory25MConfig, MathFactoryMicroLooped25M
+
 
 def log(msg: str) -> None:
     print(msg, flush=True)
@@ -198,35 +200,48 @@ def run_local_cuda_training(args, bundle):
     tokenizer = SimpleMathTokenizer(texts=texts)
     log(f"[CUDA-TRAINER] Built math tokenizer: vocab={len(tokenizer.id2tok)}, SFT={len(sequences)}, DPO={len(pref_pairs)}")
 
-    model = CudaMathTransformer(
-        vocab_size=len(tokenizer.id2tok),
-        d_model=192,
-        n_heads=6,
-        n_layers=4,
-        max_len=192,
-        lora_rank=args.lora_rank,
-    ).to(device)
+    is_v4_25m = args.base_model == "mathfactory-microlooped-25m"
+    if is_v4_25m:
+        v4_cfg = MathFactory25MConfig(vocab_size=max(2048, len(tokenizer.id2tok)))
+        model = MathFactoryMicroLooped25M(v4_cfg).to(device)
+        model.max_len = v4_cfg.max_seq_len
+        ref_model = MathFactoryMicroLooped25M(v4_cfg).to(device)
+        ref_model.max_len = v4_cfg.max_seq_len
+    else:
+        model = CudaMathTransformer(
+            vocab_size=len(tokenizer.id2tok),
+            d_model=192,
+            n_heads=6,
+            n_layers=4,
+            max_len=192,
+            lora_rank=args.lora_rank,
+        ).to(device)
+        ref_model = CudaMathTransformer(
+            vocab_size=len(tokenizer.id2tok),
+            d_model=192,
+            n_heads=6,
+            n_layers=4,
+            max_len=192,
+            lora_rank=args.lora_rank,
+        ).to(device)
+
     total_params = sum(p.numel() for p in model.parameters())
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float32
-    log(f"[CUDA-TRAINER] Model params: {total_params:,} (CUDA {'BF16-AMP' if use_bf16 else 'FP32'} + LoRA r={args.lora_rank})")
+    arch_tag = "MathFactory-MicroLooped-25M V4 (OLDE+Cayley+JEPA+PhantomGrad m=2+PTO)" if is_v4_25m else f"epochal-local-cuda LoRA r={args.lora_rank}"
+    log(f"[CUDA-TRAINER] Architecture: {arch_tag}")
+    log(f"[CUDA-TRAINER] Model params: {total_params:,} ({total_params/1e6:.2f}M) | CUDA {'BF16-AMP' if use_bf16 else 'FP32'}")
 
-    # Snapshot untrained base policy for frozen pi_ref & Base-vs-LoRA A/B inference!
-    base_snapshot = copy.deepcopy(model.state_dict())
-    ref_model = CudaMathTransformer(
-        vocab_size=len(tokenizer.id2tok),
-        d_model=192,
-        n_heads=6,
-        n_layers=4,
-        max_len=192,
-        lora_rank=args.lora_rank,
-    ).to(device)
+    # Snapshot untrained base policy on CPU to conserve GPU VRAM for 25M model!
+    base_snapshot = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     ref_model.load_state_dict(base_snapshot)
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    # Lower LR gently for 25M V4 model if default 3e-3 was passed
+    eff_lr = min(args.lr, 8e-4) if is_v4_25m else args.lr
+    optimizer = torch.optim.AdamW(model.parameters(), lr=eff_lr, weight_decay=0.01)
     t0 = time.perf_counter()
 
     sft_items = []
@@ -258,27 +273,42 @@ def run_local_cuda_training(args, bundle):
 
     warmup_steps = max(1, int(args.steps * 0.15))
     tokens_processed = 0
+    last_olde_r = 0.0
+    last_jepa = 0.0
+    last_hidden_for_pto = None
     for step in range(1, args.steps + 1):
         optimizer.zero_grad(set_to_none=True)
         if step <= warmup_steps:
-            lr_cur = args.lr * (step / warmup_steps)
+            lr_cur = eff_lr * (step / warmup_steps)
         else:
             prog = (step - warmup_steps) / max(1, args.steps - warmup_steps)
-            lr_cur = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            lr_cur = eff_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in optimizer.param_groups:
             pg["lr"] = lr_cur
 
-        # Prompt-masked SFT loss with AMP bf16 on Ampere+ GPUs
+        # Prompt-masked SFT loss with AMP bf16 on Ampere+ GPUs (plus OLDE + JEPA aux for V4 25M!)
         sft_loss = torch.tensor(0.0, device=device)
+        aux_total = torch.tensor(0.0, device=device)
+        # For 25M model, sample a mini-batch of up to 3 sequences per step for fast RTX 3060 throughput
+        step_items = train_items if not is_v4_25m else [train_items[((step - 1) * 3 + j) % len(train_items)] for j in range(min(3, len(train_items)))]
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
-            for full_t, p_len, _, _ in train_items:
+            for full_t, p_len, _, _ in step_items:
                 inp = full_t[:, :-1]
                 tgt = full_t[:, 1:].clone()
                 tgt[:, : max(0, p_len - 1)] = 0
-                logits = model(inp)
+                if is_v4_25m:
+                    logits, aux = model(inp, return_aux=True)
+                    aux_total = aux_total + aux["aux_loss"]
+                    last_olde_r = float(aux["olde_order_param"].item())
+                    last_jepa = float(aux["jepa_surprise"].item())
+                    last_hidden_for_pto = aux["hidden_final"].detach()
+                else:
+                    logits = model(inp)
                 sft_loss = sft_loss + F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=0)
                 tokens_processed += int(inp.numel())
-        sft_loss = sft_loss / max(1, len(train_items))
+        sft_loss = sft_loss / max(1, len(step_items))
+        if is_v4_25m:
+            sft_loss = sft_loss + aux_total / max(1, len(step_items))
 
         total_loss = sft_loss
         if args.method == "dpo" and dpo_items:
@@ -287,24 +317,27 @@ def run_local_cuda_training(args, bundle):
             wins = 0
             margins = []
             sig_sum = 0.0
-            for w_t, l_t, p_len in dpo_items:
-                pi_w = seq_logprob(model, w_t, p_len)
-                pi_l = seq_logprob(model, l_t, p_len)
-                with torch.no_grad():
-                    ref_w = seq_logprob(ref_model, w_t, p_len)
-                    ref_l = seq_logprob(ref_model, l_t, p_len)
-                raw_margin = (pi_w - ref_w) - (pi_l - ref_l)
-                scaled_margin = beta * raw_margin
-                dpo_loss = dpo_loss - F.logsigmoid(scaled_margin)
-                m_val = float(raw_margin.item())
-                margins.append(m_val)
-                if m_val > 0:
-                    wins += 1
-                sig_sum += float(torch.sigmoid(scaled_margin).item())
-            dpo_loss = dpo_loss / len(dpo_items)
+            dpo_step_items = dpo_items if not is_v4_25m else [dpo_items[((step - 1) * 2 + j) % len(dpo_items)] for j in range(min(2, len(dpo_items)))]
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+                for w_t, l_t, p_len in dpo_step_items:
+                    pi_w = seq_logprob(model, w_t, p_len)
+                    pi_l = seq_logprob(model, l_t, p_len)
+                    with torch.no_grad():
+                        ref_w = seq_logprob(ref_model, w_t, p_len)
+                        ref_l = seq_logprob(ref_model, l_t, p_len)
+                    raw_margin = (pi_w - ref_w) - (pi_l - ref_l)
+                    scaled_margin = beta * raw_margin
+                    dpo_loss = dpo_loss - F.logsigmoid(scaled_margin)
+                    m_val = float(raw_margin.item())
+                    margins.append(m_val)
+                    if m_val > 0:
+                        wins += 1
+                    sig_sum += float(torch.sigmoid(scaled_margin).item())
+                    tokens_processed += int(w_t.numel() + l_t.numel())
+            dpo_loss = dpo_loss / len(dpo_step_items)
             total_loss = 0.55 * sft_loss + 0.45 * dpo_loss
-            last_reward = sig_sum / len(dpo_items)
-            last_win_rate = round((wins / len(dpo_items)) * 100.0, 1)
+            last_reward = sig_sum / len(dpo_step_items)
+            last_win_rate = round((wins / len(dpo_step_items)) * 100.0, 1)
             last_margin = round(sum(margins) / len(margins), 3)
 
         elif args.method == "grpo" and train_items:
@@ -314,27 +347,29 @@ def run_local_cuda_training(args, bundle):
             rollouts = []
             rewards = []
             model.eval()
-            for _ in range(G):
-                seq_ids, _ = sample_rollout(model, prompt_ids, max_new=24, temperature=0.85, top_k=12, device=device)
-                gen_text = tokenizer.decode(seq_ids[len(prompt_ids):])
-                r = score_verifiable_rollout(gen_text, ref_comp)
-                rollouts.append(seq_ids)
-                rewards.append(r)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+                for _ in range(G):
+                    seq_ids, _ = sample_rollout(model, prompt_ids, max_new=24, temperature=0.85, top_k=12, device=device)
+                    gen_text = tokenizer.decode(seq_ids[len(prompt_ids):])
+                    r = score_verifiable_rollout(gen_text, ref_comp)
+                    rollouts.append(seq_ids)
+                    rewards.append(r)
             model.train()
 
             r_mean = sum(rewards) / G
             r_std = math.sqrt(sum((r - r_mean) ** 2 for r in rewards) / G) + 1e-6
             grpo_pg = torch.tensor(0.0, device=device)
-            for seq_ids, r in zip(rollouts, rewards):
-                if len(seq_ids) < p_len + 2:
-                    continue
-                t_seq = torch.tensor([seq_ids], dtype=torch.long, device=device)
-                pi_lp = seq_logprob(model, t_seq, len(prompt_ids))
-                with torch.no_grad():
-                    ref_lp = seq_logprob(ref_model, t_seq, len(prompt_ids))
-                adv = (r - r_mean) / r_std
-                kl = (pi_lp - ref_lp).pow(2)
-                grpo_pg = grpo_pg + (-adv * pi_lp + 0.04 * kl)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+                for seq_ids, r in zip(rollouts, rewards):
+                    if len(seq_ids) < p_len + 2:
+                        continue
+                    t_seq = torch.tensor([seq_ids], dtype=torch.long, device=device)
+                    pi_lp = seq_logprob(model, t_seq, len(prompt_ids))
+                    with torch.no_grad():
+                        ref_lp = seq_logprob(ref_model, t_seq, len(prompt_ids))
+                    adv = (r - r_mean) / r_std
+                    kl = (pi_lp - ref_lp).pow(2)
+                    grpo_pg = grpo_pg + (-adv * pi_lp + 0.04 * kl)
             grpo_pg = grpo_pg / G
             total_loss = 0.65 * sft_loss + 0.35 * grpo_pg.clamp(min=-0.5, max=2.5)
             last_reward = r_mean
@@ -349,7 +384,7 @@ def run_local_cuda_training(args, bundle):
         last_loss = float(total_loss.item())
 
         if step == 1 or step % max(1, args.steps // 8) == 0 or step == args.steps:
-            with torch.no_grad():
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
                 val_loss = 0.0
                 for v_t, vp_len, _, _ in val_items:
                     val_loss += float(-seq_logprob(model, v_t, vp_len).item())
@@ -368,20 +403,31 @@ def run_local_cuda_training(args, bundle):
                 "tokensPerSec": int(tokens_processed / elapsed),
                 "peakVramMb": vram_mb,
                 "precision": "bf16" if use_bf16 else "fp32",
+                "oldeOrderR": round(last_olde_r, 4) if is_v4_25m else None,
+                "jepaSurprise": round(last_jepa, 4) if is_v4_25m else None,
                 "elapsedSec": round(elapsed, 2),
             }
             log(f"METRIC {json.dumps(payload)}")
+
+    # PTO Stage-C Eq. 16 Ridge Folding for MathFactory-MicroLooped-25M (0.0% inference overhead!)
+    pto_fold_cos = None
+    if is_v4_25m and last_hidden_for_pto is not None:
+        pto_fold_cos = model.apply_pto_stage_c_fold(last_hidden_for_pto)
+        log(f"[CUDA-TRAINER] Applied PTO Stage-C Eq. 16 Ridge Fold -> fold_cosine = {pto_fold_cos:.6f} (0% inference overhead)")
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "epochal_cuda_lora.pt"
     torch.save({
-        "model_state_dict": model.state_dict(),
+        "arch": "mathfactory-microlooped-25m" if is_v4_25m else "epochal-local-cuda",
+        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         "base_state_dict": base_snapshot,
         "vocab": tokenizer.id2tok,
+        "vocab_size": max(2048, len(tokenizer.id2tok)) if is_v4_25m else len(tokenizer.id2tok),
         "lora_rank": args.lora_rank,
         "method": args.method,
         "final_loss": last_loss,
+        "pto_fold_cosine": pto_fold_cos,
     }, ckpt_path)
     log(f"[CUDA-TRAINER] Saved CUDA checkpoint (with base snapshot for A/B eval) to {ckpt_path}")
 
@@ -392,29 +438,43 @@ def run_cuda_inference(args):
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     vocab = ckpt["vocab"]
     lora_rank = int(ckpt.get("lora_rank", 8))
+    arch = ckpt.get("arch", "epochal-local-cuda")
     tokenizer = SimpleMathTokenizer(vocab=vocab)
+
+    def build_arch():
+        if arch == "mathfactory-microlooped-25m":
+            v4_cfg = MathFactory25MConfig(vocab_size=int(ckpt.get("vocab_size", max(2048, len(vocab)))))
+            m = MathFactoryMicroLooped25M(v4_cfg).to(device)
+            m.max_len = v4_cfg.max_seq_len
+            return m
+        return CudaMathTransformer(vocab_size=len(vocab), lora_rank=lora_rank).to(device)
 
     t0 = time.perf_counter()
     prompt_ids = tokenizer.encode(f"<PROMPT>{args.prompt}\n", max_len=128, add_eos=False)
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float32
 
-    tuned_model = CudaMathTransformer(vocab_size=len(vocab), lora_rank=lora_rank).to(device)
-    tuned_model.load_state_dict(ckpt["model_state_dict"])
+    tuned_model = build_arch()
+    tuned_model.load_state_dict(ckpt["model_state_dict"], strict=False)
     tuned_model.eval()
-    tuned_seq, tuned_prob = sample_rollout(tuned_model, prompt_ids, max_new=args.max_tokens, temperature=0.0, device=device)
+    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+        tuned_seq, tuned_prob = sample_rollout(tuned_model, prompt_ids, max_new=args.max_tokens, temperature=0.0, device=device)
     tuned_text = tokenizer.decode(tuned_seq[len(prompt_ids):]).strip()
 
     base_text = "(Base snapshot not stored in legacy checkpoint)"
     base_prob = 0.0
     if "base_state_dict" in ckpt:
-        base_model = CudaMathTransformer(vocab_size=len(vocab), lora_rank=lora_rank).to(device)
-        base_model.load_state_dict(ckpt["base_state_dict"])
+        base_model = build_arch()
+        base_model.load_state_dict(ckpt["base_state_dict"], strict=False)
         base_model.eval()
-        base_seq, base_prob = sample_rollout(base_model, prompt_ids, max_new=args.max_tokens, temperature=0.0, device=device)
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_bf16):
+            base_seq, base_prob = sample_rollout(base_model, prompt_ids, max_new=args.max_tokens, temperature=0.0, device=device)
         base_text = tokenizer.decode(base_seq[len(prompt_ids):]).strip()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     print(json.dumps({
         "device": f"{device} ({dev_name})",
+        "arch": arch,
         "method": ckpt.get("method", "dpo"),
         "baseOutput": base_text or "(empty)",
         "tunedOutput": tuned_text or "(empty)",
@@ -476,7 +536,7 @@ def main():
     with open(args.dataset, "r", encoding="utf-8") as f:
         bundle = json.load(f)
 
-    if args.base_model == "epochal-local-cuda":
+    if args.base_model in ("epochal-local-cuda", "mathfactory-microlooped-25m"):
         run_local_cuda_training(args, bundle)
     else:
         run_hf_peft_training(args, bundle)

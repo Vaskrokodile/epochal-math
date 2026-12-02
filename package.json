@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "concurrently -k -n server,web -c blue,cyan \"npm --workspace=server run dev\" \"npm --workspace=web run dev\"",
     "bench": "npm --workspace=server run bench",
+    "train:25m": "python trainer-cuda/run_mathfactory_epochal.py",
     "mcp": "npm --workspace=server run mcp",
     "build": "npm --workspace=server run build && npm --workspace=web run build",
     "build:rust": "cargo build --release --manifest-path rust-core/Cargo.toml",

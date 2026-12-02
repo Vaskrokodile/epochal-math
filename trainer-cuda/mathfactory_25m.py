@@ -306,6 +306,9 @@ class OscillatoryLatentDynamicsEngine(nn.Module):
         return h + h_delta, {
             "order_param": order_param.mean(),
             "lyap_energy": lyap_energy.mean(),
+            "theta_final": theta.view(B, T, N),
+            "energy_per_seq": lyap_energy.view(B, T).mean(dim=-1),
+            "order_per_seq": order_param.view(B, T).mean(dim=-1),
         }
 
 
@@ -346,11 +349,13 @@ def apply_partial_rope(x: torch.Tensor, rope_dim: int) -> torch.Tensor:
     key = (T, half, str(x.device), x.dtype)
     cached = _ROPE_CACHE.get(key)
     if cached is None:
-        pos = torch.arange(T, device=x.device, dtype=torch.float32)
-        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half))
-        angles = torch.outer(pos, inv_freq)
-        cos = torch.cos(angles)[None, None, :, :].to(x.dtype)
-        sin = torch.sin(angles)[None, None, :, :].to(x.dtype)
+        # Always allocate cached RoPE outside inference_mode so training backward can save cos/sin safely!
+        with torch.inference_mode(False), torch.no_grad():
+            pos = torch.arange(T, device=x.device, dtype=torch.float32)
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half))
+            angles = torch.outer(pos, inv_freq)
+            cos = torch.cos(angles)[None, None, :, :].to(x.dtype)
+            sin = torch.sin(angles)[None, None, :, :].to(x.dtype)
         _ROPE_CACHE[key] = (cos, sin)
     else:
         cos, sin = cached
@@ -653,6 +658,14 @@ class MathFactoryMicroLooped25M(nn.Module):
             "olde_energy": olde_energy.detach(),
             "beta_mean": beta_h.detach().mean(),
             "hidden_final": h.detach(),
+            # Live differentiable native geometric handles (zero extra inference cost!):
+            "hidden_live": h,
+            "beta_h_live": beta_h,
+            "h_pre_jepa": h_pre_jepa,
+            "h_post_jepa": h_post_jepa,
+            "olde_theta_live": olde_info.get("theta_final"),
+            "olde_energy_per_seq": olde_info.get("energy_per_seq"),
+            "olde_order_per_seq": olde_info.get("order_per_seq"),
         }
 
     @torch.no_grad()

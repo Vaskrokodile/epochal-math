@@ -12,6 +12,8 @@
     "bench": "npm --workspace=server run bench",
     "train:25m": "python trainer-cuda/run_mathfactory_epochal.py",
     "train:25m:experiment": "python trainer-cuda/train_mathfactory_experiment.py",
+    "compile:native": "python trainer-cuda/math_native_formats.py compile",
+    "train:25m:native": "python trainer-cuda/train_native_geometry.py",
     "mcp": "npm --workspace=server run mcp",
     "build": "npm --workspace=server run build && npm --workspace=web run build",
     "build:rust": "cargo build --release --manifest-path rust-core/Cargo.toml",

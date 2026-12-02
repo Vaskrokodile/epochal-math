@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from mathfactory_25m import MathFactory25MConfig, MathFactoryMicroLooped25M
+from math_curriculum import MathDigitTokenizer
 
 
 def log(msg: str) -> None:
@@ -439,7 +440,10 @@ def run_cuda_inference(args):
     vocab = ckpt["vocab"]
     lora_rank = int(ckpt.get("lora_rank", 8))
     arch = ckpt.get("arch", "epochal-local-cuda")
-    tokenizer = SimpleMathTokenizer(vocab=vocab)
+    if ckpt.get("tokenizer_type") == "math-digit-v1":
+        tokenizer = MathDigitTokenizer(vocab=vocab)
+    else:
+        tokenizer = SimpleMathTokenizer(vocab=vocab)
 
     def build_arch():
         if arch == "mathfactory-microlooped-25m":

@@ -330,25 +330,32 @@ class SynapticGatedDeltaNet(nn.Module):
         self.qkv = nn.Linear(d, 3 * d, bias=False)
         self.beta_gate = nn.Linear(d, self.n_heads, bias=True)
         self.decay_gate = nn.Linear(d, self.n_heads, bias=True)
+        # Multi-timescale forget-gate bias: fast heads (half-life ~5 tok) + slow heads (half-life ~90+ tok)
+        # Prevents exponential vanishing of prompt numbers across 20-200 token derivations!
+        with torch.no_grad():
+            self.decay_gate.bias.copy_(torch.linspace(1.5, 4.5, self.n_heads))
+            self.beta_gate.bias.fill_(-1.0)
         self.out_gate = nn.Linear(d, d, bias=False)
         self.proj = nn.Linear(d, d, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, D = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
-        q = F.silu(q).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        q = F.normalize(F.silu(q).view(B, T, self.n_heads, self.head_dim).transpose(1, 2), dim=-1)
         k = F.normalize(F.silu(k).view(B, T, self.n_heads, self.head_dim).transpose(1, 2), dim=-1)
         v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
 
-        # Causal gated associative attention approximation (parallel on GPU in O(T^2) for short T<=512)
+        # Causal gated associative attention (multi-timescale exponential decay)
         beta = torch.sigmoid(self.beta_gate(x)).transpose(1, 2).unsqueeze(-1)  # [B, H, T, 1]
         decay = torch.sigmoid(self.decay_gate(x)).transpose(1, 2)  # [B, H, T]
         log_decay = torch.log(decay.float().clamp(min=1e-4)).cumsum(dim=-1)  # [B, H, T]
         diff = log_decay.unsqueeze(-1) - log_decay.unsqueeze(-2)  # [B, H, T, T]
         causal = torch.tril(torch.ones(T, T, device=x.device, dtype=torch.bool))
         decay_mask = torch.exp(diff.clamp(min=-20.0, max=0.0)) * causal
-        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) / math.sqrt(self.head_dim)
+        scores = torch.matmul(q.float(), k.float().transpose(-2, -1))
         weights = (scores * decay_mask) * beta.float()
+        denom = weights.abs().sum(dim=-1, keepdim=True).clamp(min=1.0)
+        weights = weights / denom
         out = torch.matmul(weights.to(v.dtype), v).transpose(1, 2).contiguous().view(B, T, D)
         return self.proj(out * torch.sigmoid(self.out_gate(x)))
 
@@ -545,6 +552,9 @@ class MathFactoryMicroLooped25M(nn.Module):
 
         h_pre_jepa = h
         grad_loops = K - no_grad_loops
+        # Reset kv_cache on entering grad_loops so core ZHA k_proj & v_proj receive full gradients!
+        if grad_loops > 0:
+            kv_cache = [None] * c.n_core_layers
         for _ in range(grad_loops):
             h, kv_cache, olde_info = self._run_core_step(h, u_inject, kv_cache)
         h_post_jepa = h

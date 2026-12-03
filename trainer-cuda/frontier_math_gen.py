@@ -71,6 +71,8 @@ def generate_frontier_round_corpus(
         ("poly_eval", 6, "algebra"),
         ("poly_expand", 4, "algebra"),
         ("matrix_det2", 5, "algebra"),
+        ("matrix_eig2", 4, "algebra"),
+        ("fermat_mod_red", 5, "number_theory"),
         ("taylor_coeff", 4, "calculus"),
         ("deriv_poly", 8, "calculus"),
         ("deriv_chain", 4, "calculus"),
@@ -380,6 +382,32 @@ def generate_frontier_round_corpus(
             ans = str(det)
             tier = "algebra"
 
+        elif kind == "matrix_eig2":
+            # Construct integer-eigenvalue 2x2 matrix via diagonal/triangular similarity
+            l1, l2 = rng.randint(-8, 10), rng.randint(-8, 10)
+            if l1 > l2:
+                l1, l2 = l2, l1
+            tr = l1 + l2
+            det = l1 * l2
+            # Upper triangular or simple 2x2 with exact trace=l1+l2 and det=l1*l2
+            off = rng.randint(-6, 6)
+            prompt = f"Find the eigenvalues of the 2x2 matrix [[{l1}, {off}], [0, {l2}]]."
+            thought = f"Trace = {l1} + {l2} = {tr}, det = {l1}*{l2} = {det}. Characteristic eq (lambda - ({l1}))*(lambda - ({l2})) = 0 -> {l1}, {l2}."
+            ans = f"{l1}, {l2}"
+            tier = "algebra"
+
+        elif kind == "fermat_mod_red":
+            p = rng.choice([5, 7, 11, 13, 17, 19])
+            a = rng.randint(2, p - 1)
+            q_k = rng.randint(1, 5)
+            r = rng.randint(0, min(4, p - 2))
+            e = q_k * (p - 1) + r
+            ans_v = pow(a, r, p)
+            prompt = f"Compute {a}^{e} mod {p}."
+            thought = f"By Fermat little theorem, {a}^{p-1} = 1 (mod {p}). Divide exponent: {e} = {q_k}*{p-1} + {r}, so {a}^{e} = {a}^{r} mod {p} = {ans_v}."
+            ans = str(ans_v)
+            tier = "number_theory"
+
         elif kind == "taylor_coeff":
             a = rng.randint(2, 6)
             k = rng.randint(2, 5)
@@ -487,8 +515,12 @@ def generate_frontier_round_corpus(
             V, F = rng.randint(4, 36), rng.randint(4, 36)
             S = V + F
             E = S - 2
+            vo, vt = V % 10, V // 10
+            fo, ft = F % 10, F // 10
+            c1, so = divmod(vo + fo, 10)
+            st = vt + ft + c1
             prompt = f"A convex polyhedron has V = {V} vertices and F = {F} faces. How many edges E does it have?"
-            thought = f"Euler's convex polyhedron formula: V - E + F = 2 -> E = V + F - 2. First {V} + {F} = {S}, then {S} - 2 = {E}."
+            thought = f"Euler formula V - E + F = 2 -> E = V + F - 2. Add {V}+{F}: ones {vo}+{fo}={vo+fo} (carry {c1}), tens {vt}+{ft}+{c1}={st} -> {S}. Then {S} - 2 = {E}."
             ans = str(E)
             tier = "calculus"
 

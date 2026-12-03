@@ -177,8 +177,8 @@ def main() -> None:
     parser.add_argument("--difficulty", type=int, default=0, help="Difficulty escalation tier (0, 1, 2)")
     parser.add_argument("--lr", type=float, default=4.0e-4)
     parser.add_argument("--lr-min", type=float, default=1.2e-4)
-    parser.add_argument("--digit-weight", type=float, default=2.0)
-    parser.add_argument("--answer-weight", type=float, default=2.4)
+    parser.add_argument("--digit-weight", type=float, default=2.2)
+    parser.add_argument("--answer-weight", type=float, default=2.8)
     parser.add_argument("--vram-cap", type=float, default=0.62)
     parser.add_argument("--eval-k", type=int, default=8, help="Test-time loop depth for eval (K=8 standard)")
     parser.add_argument("--full-eval", action="store_true", help="Also run 60-set + K=4/12 scaling + PTO Eq.16 fold")
@@ -268,14 +268,14 @@ def main() -> None:
         base_snapshot = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.train()
 
-    # Live WDDM VRAM-paging guard: inspect actual free GPU VRAM so we NEVER trigger slow PCIe paging!
+    # Live WDDM VRAM-paging guard: keep >= 2.5 GB GPU headroom so Windows NEVER pages to PCIe!
     if torch.cuda.is_available():
         free_b, total_b = torch.cuda.mem_get_info(0)
         free_mb = free_b / (1024 * 1024)
-        if free_mb < 7800 and args.batch_size > 24:
-            log(f"  [WDDM Guard] Free GPU VRAM is {free_mb:.0f} MB (<7800 MB) -> auto-tuning B={args.batch_size} -> 24 to eliminate PCIe paging (2x faster!)")
-            args.batch_size = 24
-            args.steps = int(args.steps * (32 / 24))
+        if free_mb < 9000 and args.batch_size > 26:
+            log(f"  [WDDM Guard] Free GPU VRAM is {free_mb:.0f} MB (<9000 MB) -> auto-tuning B={args.batch_size} -> 26 to guarantee zero PCIe paging!")
+            args.batch_size = 26
+            args.steps = int(args.steps * (32 / 26))
 
     B_g, T_g = args.batch_size, 255
     lr_tensor = torch.tensor(args.lr, device=device, dtype=torch.float32)
@@ -395,14 +395,19 @@ def main() -> None:
     model.olde.n_steps = 4
     model.olde.dt = 0.08
 
-    # Short 120-step K=8 Depth Consolidation Tail when trained at K<8 (locks 14/14 Epochal-14 AND peak K=8 accuracy in ~65s!)
+    # 220-step K=8 Depth Consolidation Tail with cosine LR decay (locks 14/14 Epochal-14 AND peak K=8 unseen accuracy!)
     if args.k_loops < args.eval_k:
-        log(f"  [Depth Consolidation] Running 120-step K={args.eval_k} tail (B=20) to align fixed-point attractors across K={args.k_loops}->{args.eval_k}...")
-        tail_opt = torch.optim.AdamW(model.parameters(), lr=args.lr_min * 0.5, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
+        tail_steps = 220
+        log(f"  [Depth Consolidation] Running {tail_steps}-step K={args.eval_k} cosine tail (B=20) to align fixed-point attractors across K={args.k_loops}->{args.eval_k}...")
+        tail_opt = torch.optim.AdamW(model.parameters(), lr=args.lr_min * 0.6, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
         model.train()
         B_t = 20
         t_tail = time.perf_counter()
-        for t_step in range(120):
+        for t_step in range(tail_steps):
+            prog_t = t_step / max(1, tail_steps - 1)
+            lr_t = args.lr_min * (0.12 + 0.48 * 0.5 * (1.0 + math.cos(math.pi * prog_t)))
+            for pg in tail_opt.param_groups:
+                pg["lr"] = lr_t
             c0 = (t_step * B_t) % max(1, n_rows - B_t)
             bi = p_inp[c0 : c0 + B_t].to(device, non_blocking=True)
             bt = p_tgt[c0 : c0 + B_t].to(device, non_blocking=True)

@@ -39,22 +39,35 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         c = rng.randint(1, min(20, (b * b) // 4))
         mode = rng.choice([2, 3])
         if mode == 2:
-            val = (b * b - 2 * c) % 1000
+            b2 = b * b
+            two_c = 2 * c
+            val = (b2 - two_c) % 1000
             prompt = f"AIME: Let r and s be the roots of x^2 - {b}*x + {c} = 0. Find r^2 + s^2."
-            thought = f"By Vieta, r+s = {b} and r*s = {c}. Then r^2 + s^2 = (r+s)^2 - 2*r*s = {b*b} - {2*c} = {val}."
+            thought = f"Vieta: r+s={b}, r*s={c}. (r+s)^2={b}*{b}={b2}, 2*r*s={two_c}. r^2+s^2={b2}-{two_c}={val}."
         else:
-            val = (b ** 3 - 3 * b * c) % 1000
+            b2 = b * b
+            b3 = b2 * b
+            t2 = 3 * b * c
+            diff = b3 - t2
+            val = diff % 1000
             prompt = f"AIME: Let r and s be the roots of x^2 - {b}*x + {c} = 0. Find (r^3 + s^3) mod 1000."
-            thought = f"By Vieta, r+s = {b}, r*s = {c}. Identity r^3 + s^3 = (r+s)^3 - 3*r*s*(r+s) = {b**3} - {3*b*c} = {b**3 - 3*b*c}, mod 1000 = {val}."
+            thought = f"Vieta: r+s={b}, r*s={c}. {b}^2={b2}, {b}^3={b2}*{b}={b3}; 3*r*s*(r+s)=3*{c}*{b}={t2}. {b3}-{t2}={diff}, mod 1000={val}."
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "stars_bars":
         k = rng.choice([3, 4])
         n = rng.randint(k + 3, 22 if k == 3 else 16)
-        val = math.comb(n - 1, k - 1) % 1000
+        m = n - 1
+        comb_v = math.comb(m, k - 1)
+        val = comb_v % 1000
         vars_s = " + ".join(f"x_{i}" for i in range(1, k + 1))
         prompt = f"AIME: How many positive integer tuples solve {vars_s} = {n}? Give the answer mod 1000."
-        thought = f"By Stars and Bars for positive integers, count = C({n}-1, {k}-1) = C({n-1}, {k-1}) = {math.comb(n-1, k-1)}, mod 1000 = {val}."
+        if k == 3:
+            num = m * (m - 1)
+            thought = f"Stars and Bars: C({m},2) = ({m}*{m-1})/2 = {num}/2 = {comb_v}, mod 1000 = {val}."
+        else:
+            num = m * (m - 1) * (m - 2)
+            thought = f"Stars and Bars: C({m},3) = ({m}*{m-1}*{m-2})/6 = {num}/6 = {comb_v}, mod 1000 = {val}."
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "incl_excl":
@@ -66,7 +79,7 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         if val >= 1000:
             return None
         prompt = f"AIME: How many integers from 1 to {N} inclusive are divisible by {a} or {b}?"
-        thought = f"Inclusion-Exclusion: floor({N}/{a})={ca}, floor({N}/{b})={cb}, lcm({a},{b})={L}, floor({N}/{L})={cl}. Count = {ca} + {cb} - {cl} = {val}."
+        thought = f"Inclusion-Exclusion: floor({N}/{a})={ca}, floor({N}/{b})={cb}, lcm({a},{b})={L}, floor({N}/{L})={cl}. {ca}+{cb}={ca+cb}, {ca+cb}-{cl}={val}."
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "legendre_vp":
@@ -75,13 +88,17 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         total = 0
         pk = p
         terms = []
+        running = []
         while pk <= n:
             t = n // pk
-            terms.append(f"floor({n}/{pk})={t}")
+            terms.append(f"{n}//{pk}={t}")
+            prev = total
             total += t
+            if prev > 0:
+                running.append(f"{prev}+{t}={total}")
             pk *= p
         prompt = f"AIME: Find the largest integer k such that {p}^k divides {n}!."
-        thought = f"Legendre's formula v_{p}({n}!): " + " + ".join(terms) + f" = {total}."
+        thought = f"Legendre v_{p}({n}!): " + ", ".join(terms) + "; sum: " + ", ".join(running) + f" -> {total}."
         return _fmt(prompt, thought, str(total), "aime")
 
     if kind == "power_of_point":
@@ -216,7 +233,7 @@ def _format_mcq(rng: random.Random, question: str, thought: str, correct_str: st
     ans_letter = letters[opts.index(correct_str)]
     opt_lines = " ".join(f"({l}) {o}" for l, o in zip(letters, opts))
     prompt = f"GPQA: {question} {opt_lines}"
-    full_thought = f"{thought} Choice ({ans_letter})."
+    full_thought = f"{thought} Match ({ans_letter}) {correct_str}. Choice ({ans_letter})."
     return _fmt(prompt, full_thought, ans_letter, "gpqa")
 
 

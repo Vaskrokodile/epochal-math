@@ -245,10 +245,20 @@ def main() -> None:
         difficulty_boost=args.difficulty,
         tier_boosts=tier_boosts,
     )
+    # Adaptive AIME-2026 & GPQA-Diamond scaling based on previous round's frontier scores!
+    n_aime_gen, n_gpqa_gen = 20000, 20000
+    if state.get("rounds_history"):
+        last_r = state["rounds_history"][-1]
+        prev_aime = float((last_r.get("eval_aime_2026") or {}).get("acc", 50.0))
+        prev_gpqa = float((last_r.get("eval_gpqa_diamond") or {}).get("acc", 50.0))
+        n_aime_gen = int(max(16000, min(30000, 20000 + (75.0 - prev_aime) * 160)))
+        n_gpqa_gen = int(max(16000, min(30000, 20000 + (75.0 - prev_gpqa) * 160)))
+        log(f"Adaptive AIME/GPQA volume (prev AIME={prev_aime}%, GPQA={prev_gpqa}%): n_aime={n_aime_gen:,}, n_gpqa={n_gpqa_gen:,}")
+
     aime_gpqa_items = generate_aime_gpqa_train_corpus(
         round_idx=r_num,
-        n_aime=20000,
-        n_gpqa=20000,
+        n_aime=n_aime_gen,
+        n_gpqa=n_gpqa_gen,
         exclude_prompts=eval_prompts,
     )
     fresh_items.extend(aime_gpqa_items)
@@ -284,12 +294,12 @@ def main() -> None:
         base_snapshot = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.train()
 
-    # Live WDDM VRAM-paging guard: keep >= 2.5 GB GPU headroom so Windows NEVER pages to PCIe!
+    # Live WDDM VRAM-paging guard: keep >= 2.8 GB GPU headroom so Windows NEVER pages to PCIe!
     if torch.cuda.is_available():
         free_b, total_b = torch.cuda.mem_get_info(0)
         free_mb = free_b / (1024 * 1024)
-        if free_mb < 9000 and args.batch_size > 26:
-            log(f"  [WDDM Guard] Free GPU VRAM is {free_mb:.0f} MB (<9000 MB) -> auto-tuning B={args.batch_size} -> 26 to guarantee zero PCIe paging!")
+        if free_mb < 10200 and args.batch_size > 26:
+            log(f"  [WDDM Guard] Free GPU VRAM is {free_mb:.0f} MB (<10200 MB) -> auto-tuning B={args.batch_size} -> 26 to guarantee zero PCIe paging!")
             args.batch_size = 26
             args.steps = int(args.steps * (32 / 26))
 

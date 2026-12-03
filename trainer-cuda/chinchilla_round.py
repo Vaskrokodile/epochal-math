@@ -395,17 +395,19 @@ def main() -> None:
     model.olde.n_steps = 4
     model.olde.dt = 0.08
 
-    # 220-step K=8 Depth Consolidation Tail with cosine LR decay (locks 14/14 Epochal-14 AND peak K=8 unseen accuracy!)
+    # 240-step K=8 Depth Consolidation Tail with cosine LR decay + SWA tail weight averaging!
     if args.k_loops < args.eval_k:
-        tail_steps = 220
-        log(f"  [Depth Consolidation] Running {tail_steps}-step K={args.eval_k} cosine tail (B=20) to align fixed-point attractors across K={args.k_loops}->{args.eval_k}...")
+        tail_steps = 240
+        log(f"  [Depth Consolidation + SWA] Running {tail_steps}-step K={args.eval_k} cosine tail (B=20) with SWA averaging...")
         tail_opt = torch.optim.AdamW(model.parameters(), lr=args.lr_min * 0.6, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
         model.train()
         B_t = 20
         t_tail = time.perf_counter()
+        swa_sum: Dict[str, torch.Tensor] = {}
+        swa_count = 0
         for t_step in range(tail_steps):
             prog_t = t_step / max(1, tail_steps - 1)
-            lr_t = args.lr_min * (0.12 + 0.48 * 0.5 * (1.0 + math.cos(math.pi * prog_t)))
+            lr_t = args.lr_min * (0.10 + 0.50 * 0.5 * (1.0 + math.cos(math.pi * prog_t)))
             for pg in tail_opt.param_groups:
                 pg["lr"] = lr_t
             c0 = (t_step * B_t) % max(1, n_rows - B_t)
@@ -421,10 +423,22 @@ def main() -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             tail_opt.step()
             round_tokens += sum(row_toks[c0 : c0 + B_t])
+            # Accumulate Stochastic Weight Average over final 5 snapshots on CPU (0 GPU VRAM overhead!)
+            if t_step >= tail_steps - 100 and (t_step + 1) % 20 == 0:
+                with torch.no_grad():
+                    for k_p, v_p in model.state_dict().items():
+                        v_cpu = v_p.detach().cpu().float()
+                        swa_sum[k_p] = v_cpu if k_p not in swa_sum else (swa_sum[k_p] + v_cpu)
+                    swa_count += 1
+        if swa_count > 1:
+            with torch.no_grad():
+                avg_sd = {k_p: (v_s / swa_count).to(model.state_dict()[k_p].dtype) for k_p, v_s in swa_sum.items()}
+                model.load_state_dict(avg_sd, strict=False)
+            del swa_sum, avg_sd
         del tail_opt
         gc.collect()
         torch.cuda.empty_cache()
-        log(f"  [Depth Consolidation] Done in {time.perf_counter()-t_tail:.1f}s!")
+        log(f"  [Depth Consolidation + SWA ({swa_count}x avg)] Done in {time.perf_counter()-t_tail:.1f}s!")
 
     del p_inp, p_tgt, p_w
     gc.collect()

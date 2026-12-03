@@ -157,12 +157,22 @@ def generate_frontier_round_corpus(
             a = rng.randint(11, 99)
             b = rng.randint(3, 59)
             ans_v = a * b
-            bt, bo = (b // 10) * 10, b % 10
-            if bt > 0:
-                thought = f"Distribute {a} * ({bt} + {bo}) = {a * bt} + {a * bo} = {ans_v}."
+            at, ao = a // 10, a % 10
+            bt_d, bo = b // 10, b % 10
+            bt = bt_d * 10
+            p1, p2 = a * bt, a * bo
+            # Atomic 1-digit x 1-digit partial products + explicit place-value carry sum!
+            if bt_d > 0:
+                p1_hi, p1_lo = (at * bt_d) * 100, (ao * bt_d) * 10
+                p2_hi, p2_lo = (at * bo) * 10, ao * bo
+                thought = (
+                    f"Split {a} = {at*10}+{ao} and {b} = {bt}+{bo}. "
+                    f"Partial 1: {at*10}*{bt}={p1_hi}, {ao}*{bt}={p1_lo} -> {p1}. "
+                    f"Partial 2: {at*10}*{bo}={p2_hi}, {ao}*{bo}={p2_lo} -> {p2}. "
+                    f"Sum {p1} + {p2} = {ans_v}."
+                )
             else:
-                at, ao = (a // 10) * 10, a % 10
-                thought = f"Distribute ({at} + {ao}) * {b} = {at * b} + {ao * b} = {ans_v}."
+                thought = f"Split {a} = {at*10} + {ao}. Multiply: {at*10}*{b} = {at*10*b}, {ao}*{b} = {ao*b}. Sum {at*10*b} + {ao*b} = {ans_v}."
             prompt = f"Compute {a} * {b}."
             ans = str(ans_v)
             tier = "arithmetic"
@@ -309,8 +319,14 @@ def generate_frontier_round_corpus(
             c = a * x + b
             rhs = c - b
             sign = f"+ {b}" if b >= 0 else f"- {-b}"
+            xt = (abs(x) // 10) * 10
+            xo = abs(x) % 10
+            sx = "-" if x < 0 else ""
             prompt = f"Solve {a}*x {sign} = {c} for x."
-            thought = f"Subtract {b} from both sides: {a}*x = {c} - ({b}) = {rhs}. Divide by {a}: x = {rhs}/{a} = {x}."
+            thought = (
+                f"Subtract {b}: {a}*x = {c} - ({b}) = {rhs}. "
+                f"Divide {rhs}/{a}: check {a}*{xt}={a*xt} and {a}*{xo}={a*xo}, sum={a*abs(x)} -> x = {sx}{abs(x)}."
+            )
             ans = f"x = {x}"
             tier = "algebra"
 

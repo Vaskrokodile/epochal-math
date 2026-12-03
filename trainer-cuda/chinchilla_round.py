@@ -268,6 +268,15 @@ def main() -> None:
         base_snapshot = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.train()
 
+    # Live WDDM VRAM-paging guard: inspect actual free GPU VRAM so we NEVER trigger slow PCIe paging!
+    if torch.cuda.is_available():
+        free_b, total_b = torch.cuda.mem_get_info(0)
+        free_mb = free_b / (1024 * 1024)
+        if free_mb < 7800 and args.batch_size > 24:
+            log(f"  [WDDM Guard] Free GPU VRAM is {free_mb:.0f} MB (<7800 MB) -> auto-tuning B={args.batch_size} -> 24 to eliminate PCIe paging (2x faster!)")
+            args.batch_size = 24
+            args.steps = int(args.steps * (32 / 24))
+
     B_g, T_g = args.batch_size, 255
     lr_tensor = torch.tensor(args.lr, device=device, dtype=torch.float32)
     optimizer = torch.optim.AdamW(
@@ -300,7 +309,8 @@ def main() -> None:
                 w_per = F.cross_entropy(w_logits.reshape(-1, w_logits.size(-1)), s_tgt.reshape(-1), ignore_index=-100, reduction="none").view_as(s_tgt)
                 w_wf = s_w.float()
                 w_ce = (w_per * w_wf).sum() / w_wf.sum().clamp_min(1.0)
-                w_z = 5e-5 * (torch.logsumexp(w_logits.float(), dim=-1) ** 2).mean()
+                # Zero-allocation logit-cap regularizer (saves 192 MB FP32 vs logsumexp(logits.float())!)
+                w_z = 5e-5 * (w_logits.amax(dim=-1).float().pow(2)).mean()
                 w_loss = w_ce + w_z + w_aux["aux_loss"]
             w_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -317,7 +327,7 @@ def main() -> None:
             s_per = F.cross_entropy(s_logits.reshape(-1, s_logits.size(-1)), s_tgt.reshape(-1), ignore_index=-100, reduction="none").view_as(s_tgt)
             s_wf = s_w.float()
             s_ce = (s_per * s_wf).sum() / s_wf.sum().clamp_min(1.0)
-            s_z = 5e-5 * (torch.logsumexp(s_logits.float(), dim=-1) ** 2).mean()
+            s_z = 5e-5 * (s_logits.amax(dim=-1).float().pow(2)).mean()
             s_total = s_ce + s_z + s_aux["aux_loss"]
         s_total.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

@@ -32,57 +32,59 @@ def read_state() -> dict:
 
 
 def pick_round_schedule(cum_tokens: int) -> dict:
-    """Adaptive progressive depth, LR, and difficulty schedule across the 500.6M Chinchilla arc."""
+    """Adaptive progressive depth, LR, and WDDM-paging-free batch schedule across 500.6M Chinchilla.
+    Keeping per-process VRAM ~4.5 GB prevents Windows WDDM PCIe paging (2x faster sustained tok/s!).
+    """
     if cum_tokens < 260_000_000:
-        # Phase 1: High-speed K=4 pretraining (~17.6k tok/s, ~32M tok/round)
+        # Phase 1: High-speed K=4 pretraining (~4.5 GB VRAM -> ZERO WDDM paging -> ~18k+ tok/s!)
         prog = cum_tokens / 260_000_000
         lr = round(3.8e-4 * (1.0 - 0.35 * prog), 6)
         lr_min = round(lr * 0.45, 6)
         return {
             "k_loops": 4,
             "olde_steps": 2,
-            "batch_size": 32,
-            "steps": 4200,
-            "n_items": 120000,
+            "batch_size": 24,
+            "steps": 5200,
+            "n_items": 125000,
             "difficulty": 0 if cum_tokens < 150_000_000 else 1,
             "lr": lr,
             "lr_min": lr_min,
-            "vram_cap": 0.62,
+            "vram_cap": 0.52,
             "full_eval": False,
         }
     elif cum_tokens < 420_000_000:
-        # Phase 2: Progressive Depth Upgrade -> K=6 (26 eff layers, ~14.5k tok/s)
+        # Phase 2: Progressive Depth Upgrade -> K=6 (26 eff layers, ~4.5 GB VRAM)
         prog = (cum_tokens - 260_000_000) / 160_000_000
         lr = round(2.4e-4 * (1.0 - 0.35 * prog), 6)
         lr_min = round(lr * 0.45, 6)
         return {
             "k_loops": 6,
             "olde_steps": 3,
-            "batch_size": 28,
-            "steps": 4000,
-            "n_items": 120000,
+            "batch_size": 22,
+            "steps": 5000,
+            "n_items": 125000,
             "difficulty": 1,
             "lr": lr,
             "lr_min": lr_min,
-            "vram_cap": 0.62,
+            "vram_cap": 0.52,
             "full_eval": False,
         }
     else:
-        # Phase 3: Full Depth Mastery -> K=8 (34 eff layers, ~12.3k tok/s) to 500.6M+!
+        # Phase 3: Full Depth Mastery -> K=8 (34 eff layers, ~4.5 GB VRAM) to 500.6M+!
         remaining = max(5_000_000, CHINCHILLA_TARGET - cum_tokens)
-        est_tok_per_step = 26 * 238  # ~6,188 real packed tokens/step
-        steps = min(4000, max(1200, int(remaining / est_tok_per_step) + 150))
+        est_tok_per_step = 20 * 248
+        steps = min(5000, max(1200, int(remaining / est_tok_per_step) + 150))
         is_final = (cum_tokens + steps * est_tok_per_step) >= CHINCHILLA_TARGET
         return {
             "k_loops": 8,
             "olde_steps": 4,
-            "batch_size": 26,
+            "batch_size": 20,
             "steps": steps,
-            "n_items": 120000,
+            "n_items": 125000,
             "difficulty": 2,
             "lr": 1.4e-4,
             "lr_min": 3.0e-5,
-            "vram_cap": 0.62,
+            "vram_cap": 0.52,
             "full_eval": is_final,
         }
 

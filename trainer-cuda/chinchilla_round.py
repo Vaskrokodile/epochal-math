@@ -26,12 +26,20 @@ from typing import Dict, List, Tuple
 import torch
 import torch.nn.functional as F
 
+from aime_gpqa_suite import (
+    generate_aime_gpqa_train_corpus,
+    get_frozen_aime_eval,
+    get_frozen_gpqa_eval,
+    verify_aime_answer,
+    verify_gpqa_answer,
+)
 from frontier_math_gen import generate_frontier_round_corpus
-from math_curriculum import MathDigitTokenizer, build_full_curriculum
+from math_curriculum import MathDigitTokenizer, build_full_curriculum, extract_answer_tag
 from mathfactory_25m import MathFactory25MConfig, MathFactoryMicroLooped25M
 from train_mathfactory_experiment import (
     apply_pc_safety_guardrails,
     evaluate_math_suite,
+    generate_answers_batch,
     save_checkpoint,
 )
 
@@ -61,7 +69,7 @@ def best_fit_pack_sft(
 
     encoded: List[Tuple[List[int], List[int], List[float]]] = []
     for it in items:
-        p_ids = tokenizer.encode(f"<PROMPT>{it['prompt']}\n", max_len=96, add_eos=False)
+        p_ids = tokenizer.encode(f"<PROMPT>{it['prompt']}\n", max_len=156, add_eos=False)
         f_ids = tokenizer.encode(it["fullText"], max_len=pack_len, add_eos=True)
         L = len(f_ids)
         seg_len = L - 1
@@ -228,7 +236,7 @@ def main() -> None:
             tier_boosts[t_name] = round(boost, 2)
         log(f"Adaptive Bandit tier boosts (from R{last_r['round']:02d} best={best_ev.get('overall_acc')}%): {tier_boosts}")
 
-    # Synthesize fresh unique frontier math derivations + Best-Fit 96% Bin Packing
+    # Synthesize fresh unique frontier math + AIME-2026 Olympiad + GPQA-Diamond STEM derivations!
     t_gen = time.perf_counter()
     fresh_items = generate_frontier_round_corpus(
         round_idx=r_num,
@@ -237,6 +245,14 @@ def main() -> None:
         difficulty_boost=args.difficulty,
         tier_boosts=tier_boosts,
     )
+    aime_gpqa_items = generate_aime_gpqa_train_corpus(
+        round_idx=r_num,
+        n_aime=20000,
+        n_gpqa=20000,
+        exclude_prompts=eval_prompts,
+    )
+    fresh_items.extend(aime_gpqa_items)
+    random.Random(8800 + r_num).shuffle(fresh_items)
     p_inp, p_tgt, p_w, packed_real = best_fit_pack_sft(
         fresh_items,
         tokenizer,
@@ -455,10 +471,48 @@ def main() -> None:
     if args.full_eval:
         eval_60 = evaluate_math_suite(model, tokenizer, curriculum, device, per_tier_limit=15, k_loops=args.eval_k, use_bf16=use_bf16, label=f"R{r_num:02d} FULL (60-set, K={args.eval_k})")
 
+    # Evaluate on frozen AIME-2026 Olympiad (15 problems, 000-999) + GPQA-Diamond Graduate STEM (16 problems, A/B/C/D)!
+    aime_eval_items = get_frozen_aime_eval()
+    gpqa_eval_items = get_frozen_gpqa_eval()
+    t_ag = time.perf_counter()
+    ag_prompts = [x["prompt"] for x in aime_eval_items] + [x["prompt"] for x in gpqa_eval_items]
+    ag_outs = generate_answers_batch(
+        model, tokenizer, ag_prompts, device,
+        max_new=185, temperature=0.0, k_loops=args.eval_k, use_bf16=use_bf16, batch_size=32,
+    )
+    aime_outs = ag_outs[: len(aime_eval_items)]
+    gpqa_outs = ag_outs[len(aime_eval_items) :]
+
+    aime_hits = 0
+    aime_samples = []
+    for it, (gen, conf) in zip(aime_eval_items, aime_outs):
+        ok = verify_aime_answer(gen, it["answer"])
+        if ok:
+            aime_hits += 1
+        aime_samples.append({"kind": it["subkind"], "prompt": it["prompt"], "gold": it["answer"], "pred": extract_answer_tag(gen), "ok": ok, "conf": round(conf, 3)})
+
+    gpqa_hits = 0
+    gpqa_samples = []
+    for it, (gen, conf) in zip(gpqa_eval_items, gpqa_outs):
+        ok = verify_gpqa_answer(gen, it["answer"])
+        if ok:
+            gpqa_hits += 1
+        gpqa_samples.append({"kind": it["subkind"], "prompt": it["prompt"], "gold": it["answer"], "pred": extract_answer_tag(gen), "ok": ok, "conf": round(conf, 3)})
+
+    aime_acc = round(100.0 * aime_hits / len(aime_eval_items), 1)
+    gpqa_acc = round(100.0 * gpqa_hits / len(gpqa_eval_items), 1)
+    log(
+        f"[R{r_num:02d} FRONTIER EVAL | K={args.eval_k}] "
+        f"AIME-2026: {aime_hits}/{len(aime_eval_items)} ({aime_acc}%) | "
+        f"GPQA-Diamond: {gpqa_hits}/{len(gpqa_eval_items)} ({gpqa_acc}%, random=25%) ({time.perf_counter()-t_ag:.1f}s)"
+    )
+
     # Update persistent cumulative Chinchilla state!
     state["round"] = r_num
     state["cumulative_tokens"] += round_tokens
     state["peak_tok_per_sec"] = max(state.get("peak_tok_per_sec", 0), avg_tps)
+    state["best_aime_pct"] = max(state.get("best_aime_pct", 0.0), aime_acc)
+    state["best_gpqa_pct"] = max(state.get("best_gpqa_pct", 0.0), gpqa_acc)
 
     best_of_k = eval_40 if (eval_alt is None or eval_40["overall_acc"] >= eval_alt["overall_acc"]) else eval_alt
     round_summary = {
@@ -489,6 +543,8 @@ def main() -> None:
             "overall_acc": eval_alt["overall_acc"],
             "tiers": eval_alt["tiers"],
         } if eval_alt else None,
+        "eval_aime_2026": {"correct": aime_hits, "total": len(aime_eval_items), "acc": aime_acc, "samples": aime_samples[:6]},
+        "eval_gpqa_diamond": {"correct": gpqa_hits, "total": len(gpqa_eval_items), "acc": gpqa_acc, "samples": gpqa_samples[:6]},
         "eval_60": {
             "unseen_acc": eval_60["unseen_acc"],
             "epochal14_acc": eval_60["epochal14_acc"],
@@ -528,6 +584,13 @@ def main() -> None:
     for s in best_of_k["samples"][:8]:
         mark = "PASS" if s["correct"] else "FAIL"
         log(f"  [{mark}] ({s['tier']}) Q: {s['prompt']} | Gold: {s['gold']} | Pred: {s['pred']}")
+    log(f"--- ROUND {r_num:02d} AIME-2026 & GPQA-DIAMOND SAMPLES ---")
+    for s in aime_samples[:4]:
+        mark = "PASS" if s["ok"] else "FAIL"
+        log(f"  [{mark}] (AIME/{s['kind']}) Q: {s['prompt']} | Gold: {s['gold']} | Pred: {s['pred']}")
+    for s in gpqa_samples[:4]:
+        mark = "PASS" if s["ok"] else "FAIL"
+        log(f"  [{mark}] (GPQA/{s['kind']}) Q: {s['prompt']} | Gold: {s['gold']} | Pred: {s['pred']}")
 
     rem_m = max(0.0, (CHINCHILLA_TARGET - state["cumulative_tokens"]) / 1e6)
     log(f"\nROUND {r_num:02d} COMPLETE | Cumulative: {state['cumulative_tokens']/1e6:.2f}M / 500.56M ({round_summary['chinchilla_pct']}%) | Remaining: {rem_m:.2f}M tokens")

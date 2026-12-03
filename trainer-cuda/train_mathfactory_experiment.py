@@ -229,7 +229,7 @@ def generate_answers_batch(
 
     for start in range(0, len(prompts), batch_size):
         chunk = prompts[start : start + batch_size]
-        p_lists = [tokenizer.encode(f"<PROMPT>{p}\n", max_len=96, add_eos=False) for p in chunk]
+        p_lists = [tokenizer.encode(f"<PROMPT>{p}\n", max_len=156, add_eos=False) for p in chunk]
         p_lens = [len(pl) for pl in p_lists]
         B = len(chunk)
         min_p = min(p_lens)

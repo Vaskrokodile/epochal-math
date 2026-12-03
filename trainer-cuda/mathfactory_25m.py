@@ -189,30 +189,38 @@ class WoodburyCayleyRetraction(nn.Module):
         self.register_buffer("J_inv", J_inv, persistent=False)
         self.register_buffer("eye_2r", torch.eye(2 * rank), persistent=False)
 
-    def forward(self, x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+    def prepare_operator(self, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Pre-solve the tiny 32x32 Woodbury Cayley operator ONCE per forward (instead of K times!)."""
+        with torch.amp.autocast(device_type=self.U.device.type, enabled=False):
             eta = 0.5 * torch.sigmoid(self.eta_raw.float())
             W = torch.cat([self.U.float(), self.V.float()], dim=-1)  # [D, 2r]
             WtW = W.T @ W  # [2r, 2r]
             I2r = self.eye_2r.float()
             mat = self.J_inv.float() - 0.5 * eta * WtW + 1e-5 * I2r
-            # Pure-GEMM 6-step Newton-Schulz inverse of 32x32 mat (zero cuSOLVER sync -> 100% CUDA Graph capturable!)
-            # Start from spectrally safe X0 = mat^T / ||mat||_F^2 * (2r / (||mat||_F^2 / 2r)) -> guaranteed convergence!
             mat_sq_norm = (mat * mat).sum().clamp(min=1e-6)
             X = mat.T / mat_sq_norm
             two_I = 2.0 * I2r
             for _ in range(10):
                 X = X @ (two_I - mat @ X)
-            G = (eta * (X @ W.T)).to(x.dtype)  # [2r, D]
-            W_dt = W.to(x.dtype)
+            G = (eta * (X @ W.T)).to(dtype)  # [2r, D]
+            W_dt = W.to(dtype)
+        return W_dt, G
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        delta: torch.Tensor,
+        cached_op: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        W_dt, G = cached_op if cached_op is not None else self.prepare_operator(x.dtype)
         z = x + delta
         return z + torch.matmul(torch.matmul(z, W_dt), G)
 
 
 class OscillatoryLatentDynamicsEngine(nn.Module):
     """Fused Mega-Kernel O(N * r) Low-Rank Kuramoto Oscillatory Latent Dynamics Engine (OLDE).
-    Parameterization remains exact low-rank K = U U^T + P Q^T - Q P^T, collapsed once per call
-    into an L2-resident [N, N] coupling operator + stacked [cos; sin] Tensor Core GEMM (~5x faster!).
+    Parameterization remains exact low-rank K = U U^T + P Q^T - Q P^T, hoisted ONCE per forward
+    into L2-resident operators + stacked [cos; sin] Tensor Core GEMM!
     """
 
     def __init__(self, d_model: int, n_osc: int = 256, rank: int = 16, n_steps: int = 4, dt: float = 0.08, n_attractors: int = 16):
@@ -239,14 +247,37 @@ class OscillatoryLatentDynamicsEngine(nn.Module):
         self.proj_out = nn.Linear(2 * n_osc, d_model, bias=False)
         nn.init.zeros_(self.proj_out.weight)
 
-    def forward(self, h: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        # Fused phase+amp projection on Tensor Cores (single HBM read of h!)
+    def prepare_operators(self, dtype: torch.dtype) -> Tuple[torch.Tensor, ...]:
+        """Hoist K_T, attractor trig tables, and fused phase/amp weights ONCE per forward!"""
+        inv_n = 1.0 / self.n_osc
+        with torch.amp.autocast(device_type=self.U.device.type, enabled=False):
+            Uf, Pf, Qf = self.U.float(), self.P.float(), self.Q.float()
+            B_in = torch.cat([Uf, Qf, Pf], dim=-1)
+            B_out = torch.cat([Uf, Pf, -Qf], dim=-1).T
+            K_T_dt = ((B_in @ B_out) * inv_n).to(dtype)
+            c_ph, s_ph = torch.cos(self.attractor_phases.float()), torch.sin(self.attractor_phases.float())
+            ph_cat_dt = torch.cat([c_ph, s_ph], dim=0).T.to(dtype)
+            sc_ph_dt = torch.cat([s_ph, c_ph], dim=-1).to(dtype)
+            att_s = 0.5 * torch.sigmoid(self.attractor_strength_raw.float())
+            omega = self.omega.float()
+            Uf_dt = Uf.to(dtype)
         w_pa = torch.cat([self.proj_phase.weight, self.proj_amp.weight], dim=0)
         b_pa = torch.cat([self.proj_phase.bias, self.proj_amp.bias], dim=0)
+        return (K_T_dt, ph_cat_dt, sc_ph_dt, att_s, omega, Uf_dt, w_pa, b_pa)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        cached_ops: Optional[Tuple[torch.Tensor, ...]] = None,
+        compute_metrics: bool = True,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        orig_dtype = h.dtype
+        K_T_dt, ph_cat_dt, sc_ph_dt, att_s, omega, Uf_dt, w_pa, b_pa = (
+            cached_ops if cached_ops is not None else self.prepare_operators(orig_dtype)
+        )
         pa = F.linear(h, w_pa, b_pa)
         p_raw, a_raw = pa.chunk(2, dim=-1)
 
-        orig_dtype = h.dtype
         B, T, _ = h.shape
         N = self.n_osc
         inv_n = 1.0 / N
@@ -255,21 +286,9 @@ class OscillatoryLatentDynamicsEngine(nn.Module):
             theta = math.pi * torch.tanh(p_raw.float().reshape(B * T, N) * 0.5)
             amp = F.softplus(a_raw.float().reshape(B * T, N)) + 0.05
 
-            # Build exact low-rank coupling matrix K^T = (U U^T + P Q^T - Q P^T)^T ONCE (256KB L2-resident!)
-            Uf, Pf, Qf = self.U.float(), self.P.float(), self.Q.float()
-            B_in = torch.cat([Uf, Qf, Pf], dim=-1)          # [N, 3r]
-            B_out = torch.cat([Uf, Pf, -Qf], dim=-1).T      # [3r, N]
-            K_T = (B_in @ B_out) * inv_n                    # [N, N] (already scaled by 1/N!)
-            K_T_dt = K_T.to(orig_dtype)
-
-            # Differentiable associative attractor recall on T^N (fused stacked GEMM)
             c_th, s_th = torch.cos(theta), torch.sin(theta)
-            c_ph, s_ph = torch.cos(self.attractor_phases.float()), torch.sin(self.attractor_phases.float())
-            ph_cat = torch.cat([c_ph, s_ph], dim=0).T       # [N, 2*A]
-            cs_init = torch.cat([c_th, s_th], dim=0)        # [2*BT, N]
-            # [2*BT, 2*A] -> 4 blocks (cc, cs, sc, ss) in ONE GEMM!
-            att_proj = torch.matmul(cs_init.to(orig_dtype), ph_cat.to(orig_dtype)).float() * inv_n
-            A = c_ph.size(0)
+            cs_init = torch.cat([c_th, s_th], dim=0).to(orig_dtype)
+            att_proj = torch.matmul(cs_init, ph_cat_dt).float() * inv_n
             cc_cs, sc_ss = att_proj.chunk(2, dim=0)
             cc, cs = cc_cs.chunk(2, dim=-1)
             sc, ss = sc_ss.chunk(2, dim=-1)
@@ -277,39 +296,38 @@ class OscillatoryLatentDynamicsEngine(nn.Module):
             im = sc - cs
             sync_scores = torch.sqrt(re * re + im * im + 1e-12).clamp(0.0, 1.0)
             weights = F.softmax(4.0 * sync_scores, dim=-1)
-            att_sin_cos = torch.matmul(weights.to(orig_dtype), torch.cat([s_ph, c_ph], dim=-1).to(orig_dtype)).float()
+            att_sin_cos = torch.matmul(weights.to(orig_dtype), sc_ph_dt).float()
             att_s_num, att_c_num = att_sin_cos.chunk(2, dim=-1)
             att_phi = torch.atan2(att_s_num, att_c_num + 1e-8)
-            att_s = 0.5 * torch.sigmoid(self.attractor_strength_raw.float())
 
-            omega = self.omega.float()
             dt = self.dt
-            # Fused S-step Kuramoto evolution: 1 stacked Tensor-Core GEMM per step instead of 6 FP32 GEMMs!
             for _ in range(self.n_steps):
                 c_t = torch.cos(theta)
                 s_t = torch.sin(theta)
-                cs_stack = torch.cat([c_t, s_t], dim=0).to(orig_dtype)   # [2*BT, N]
-                k_cs = torch.matmul(cs_stack, K_T_dt).float()            # [2*BT, N]
+                cs_stack = torch.cat([c_t, s_t], dim=0).to(orig_dtype)
+                k_cs = torch.matmul(cs_stack, K_T_dt).float()
                 kc, ks = k_cs.chunk(2, dim=0)
                 coupling = c_t * ks - s_t * kc
                 theta = theta + dt * (omega + coupling + att_s * torch.sin(att_phi - theta))
 
             c_out, s_out = torch.cos(theta), torch.sin(theta)
-            order_param = torch.sqrt((c_out.mean(dim=-1)) ** 2 + (s_out.mean(dim=-1)) ** 2 + 1e-12)
-            # Exact Lyapunov torus energy E(theta) via stacked GEMM
-            u_cs = torch.matmul(torch.cat([c_out, s_out], dim=0).to(orig_dtype), Uf.to(orig_dtype)).float()
-            uc, us = u_cs.chunk(2, dim=0)
-            lyap_energy = -0.5 * (uc.pow(2).sum(dim=-1) + us.pow(2).sum(dim=-1)) * inv_n
-
             complex_state = torch.cat([amp * c_out, amp * s_out], dim=-1).view(B, T, 2 * N).to(orig_dtype)
+
+            metrics: Dict[str, torch.Tensor] = {}
+            if compute_metrics:
+                order_param = torch.sqrt((c_out.mean(dim=-1)) ** 2 + (s_out.mean(dim=-1)) ** 2 + 1e-12)
+                u_cs = torch.matmul(torch.cat([c_out, s_out], dim=0).to(orig_dtype), Uf_dt).float()
+                uc, us = u_cs.chunk(2, dim=0)
+                lyap_energy = -0.5 * (uc.pow(2).sum(dim=-1) + us.pow(2).sum(dim=-1)) * inv_n
+                metrics = {
+                    "order_param": order_param.mean(),
+                    "lyap_energy": lyap_energy.mean(),
+                    "theta_final": theta.view(B, T, N),
+                    "energy_per_seq": lyap_energy.view(B, T).mean(dim=-1),
+                    "order_per_seq": order_param.view(B, T).mean(dim=-1),
+                }
         h_delta = self.proj_out(complex_state)
-        return h + h_delta, {
-            "order_param": order_param.mean(),
-            "lyap_energy": lyap_energy.mean(),
-            "theta_final": theta.view(B, T, N),
-            "energy_per_seq": lyap_energy.view(B, T).mean(dim=-1),
-            "order_per_seq": order_param.view(B, T).mean(dim=-1),
-        }
+        return h + h_delta, metrics
 
 
 class MultiScaleDilatedNCA(nn.Module):
@@ -407,14 +425,13 @@ class SynapticGatedDeltaNet(nn.Module):
         beta = torch.sigmoid(beta_raw).transpose(1, 2).unsqueeze(-1)  # [B, H, T, 1]
         decay = torch.sigmoid(decay_raw).transpose(1, 2)              # [B, H, T]
 
-        # Tensor-Core QK^T GEMM (4x faster on Ampere BF16 vs FP32!)
+        # Tensor-Core QK^T + compact BF16 decay_mask (halves HBM traffic vs FP32 [B,H,T,T]!)
         scores = torch.matmul(q, k.transpose(-2, -1))
-        log_decay = torch.log(decay.float().clamp(min=1e-4)).cumsum(dim=-1)
-        diff = (log_decay.unsqueeze(-1) - log_decay.unsqueeze(-2)).clamp(min=-20.0, max=0.0)
+        log_decay = torch.log(decay.float().clamp(min=1e-4)).cumsum(dim=-1).to(scores.dtype)
+        diff = (log_decay.unsqueeze(-1) - log_decay.unsqueeze(-2)).clamp(min=-16.0, max=0.0)
         causal = self._causal_mask[:T, :T]
         mask = causal if doc_mask is None else (causal & doc_mask)
-        decay_mask = torch.exp(diff).to(scores.dtype) * mask
-        weights = (scores * decay_mask) * beta.to(scores.dtype)
+        weights = scores * torch.exp(diff) * mask * beta.to(scores.dtype)
         denom = weights.abs().sum(dim=-1, keepdim=True).clamp(min=1.0)
         weights = weights / denom
         out = torch.matmul(weights.to(v.dtype), v).transpose(1, 2).contiguous().view(B, T, D)
@@ -586,6 +603,9 @@ class MathFactoryMicroLooped25M(nn.Module):
         u_inject: torch.Tensor,
         kv_cache: List[Optional[Tuple[torch.Tensor, torch.Tensor]]],
         doc_mask: Optional[torch.Tensor] = None,
+        cayley_op: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        olde_ops: Optional[Tuple[torch.Tensor, ...]] = None,
+        compute_metrics: bool = False,
     ) -> Tuple[torch.Tensor, List[Optional[Tuple[torch.Tensor, torch.Tensor]]], Dict[str, torch.Tensor]]:
         h_in = h
         cur = h + 0.1 * u_inject
@@ -594,9 +614,9 @@ class MathFactoryMicroLooped25M(nn.Module):
             cur, kv = blk(cur, shared_kv=kv_cache[idx], doc_mask=doc_mask)
             new_kv.append(kv)
         cur = self.nca(cur)
-        cur, olde_info = self.olde(cur)
-        # Exact Woodbury Cayley SO(D) norm-preserving geodesic retraction
-        cur = self.cayley(h_in, cur - h_in)
+        cur, olde_info = self.olde(cur, cached_ops=olde_ops, compute_metrics=compute_metrics)
+        # Exact Woodbury Cayley SO(D) norm-preserving geodesic retraction (hoisted operator!)
+        cur = self.cayley(h_in, cur - h_in, cached_op=cayley_op)
         return cur, new_kv, olde_info
 
     def forward(
@@ -619,20 +639,33 @@ class MathFactoryMicroLooped25M(nn.Module):
         kv_cache: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = [None] * c.n_core_layers
         olde_info: Dict[str, torch.Tensor] = {}
 
-        # Phantom-Grad (m=2 truncated IFT): run first K-m relaxation loops in no_grad!
+        # Phantom-Grad (m=2 truncated IFT): run first K-m relaxation loops in no_grad with hoisted operators!
         no_grad_loops = max(0, K - m) if self.training else K
         if no_grad_loops > 0:
             with torch.no_grad():
-                for _ in range(no_grad_loops):
-                    h, kv_cache, olde_info = self._run_core_step(h, u_inject, kv_cache, doc_mask=doc_mask)
+                cayley_ng = self.cayley.prepare_operator(h.dtype)
+                olde_ng = self.olde.prepare_operators(h.dtype)
+                for l_idx in range(no_grad_loops):
+                    need_m = return_aux and (no_grad_loops == K) and (l_idx == no_grad_loops - 1)
+                    h, kv_cache, olde_info = self._run_core_step(
+                        h, u_inject, kv_cache, doc_mask=doc_mask,
+                        cayley_op=cayley_ng, olde_ops=olde_ng, compute_metrics=need_m,
+                    )
 
         h_pre_jepa = h
         grad_loops = K - no_grad_loops
         # Reset kv_cache on entering grad_loops so core ZHA k_proj & v_proj receive full gradients!
         if grad_loops > 0:
             kv_cache = [None] * c.n_core_layers
-        for _ in range(grad_loops):
-            h, kv_cache, olde_info = self._run_core_step(h, u_inject, kv_cache, doc_mask=doc_mask)
+            # Hoist Cayley & OLDE operators ONCE across all grad_loops (still 100% differentiable!)
+            cayley_g = self.cayley.prepare_operator(h.dtype)
+            olde_g = self.olde.prepare_operators(h.dtype)
+            for l_idx in range(grad_loops):
+                need_m = return_aux and (l_idx == grad_loops - 1)
+                h, kv_cache, olde_info = self._run_core_step(
+                    h, u_inject, kv_cache, doc_mask=doc_mask,
+                    cayley_op=cayley_g, olde_ops=olde_g, compute_metrics=need_m,
+                )
         h_post_jepa = h
 
         # Adversarial latent branch mixing

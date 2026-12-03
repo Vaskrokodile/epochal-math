@@ -847,8 +847,8 @@ def compile_all_native_datasets(
             if it["prompt"] not in eval_prompts and (it["tier"] == "epochal_14" or it["prompt"] not in seen_p):
                 pool.append(it)
                 seen_p.add(it["prompt"])
-    pool.extend(generate_pretraining_expansion(seed=7777, exclude_prompts=eval_prompts, n_items=20000))
-    pool.extend(generate_aime_gpqa_train_corpus(round_idx=99, n_aime=6000, n_gpqa=6000, exclude_prompts=eval_prompts))
+    pool.extend(generate_pretraining_expansion(seed=7777, exclude_prompts=eval_prompts, n_items=18000))
+    pool.extend(generate_aime_gpqa_train_corpus(round_idx=99, n_aime=10000, n_gpqa=10000, exclude_prompts=eval_prompts))
     pool.extend(generate_raven_topos_train_corpus(round_idx=99, n_items=8000, exclude_prompts=eval_prompts))
     random.Random(2026).shuffle(pool)
 

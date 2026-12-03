@@ -75,6 +75,8 @@ def best_fit_pack_sft(
     """
     T = pack_len - 1
     digit_ids = {tokenizer.tok2id[d] for d in "0123456789" if d in tokenizer.tok2id}
+    choice_ids = {tokenizer.tok2id[c] for c in "ABCD" if c in tokenizer.tok2id}
+    key_ans_ids = digit_ids | choice_ids
     ans_open = tokenizer.tok2id.get("<ANSWER>", -1)
     ans_close = tokenizer.tok2id.get("</ANSWER>", -1)
 
@@ -98,7 +100,7 @@ def best_fit_pack_sft(
             if j >= start_comp:
                 seg_tgt[j] = tok_next
                 if in_ans:
-                    seg_w[j] = answer_weight if tok_next in digit_ids else 1.8
+                    seg_w[j] = answer_weight if tok_next in key_ans_ids else 2.0
                 elif tok_next in digit_ids:
                     seg_w[j] = digit_weight
                 else:
@@ -266,13 +268,13 @@ def main() -> None:
         tier_boosts=tier_boosts,
     )
     # Adaptive AIME-2026 & GPQA-Diamond scaling based on previous round's frontier scores!
-    n_aime_gen, n_gpqa_gen = 20000, 20000
+    n_aime_gen, n_gpqa_gen = 24000, 24000
     if state.get("rounds_history"):
         last_r = state["rounds_history"][-1]
         prev_aime = float((last_r.get("eval_aime_2026") or {}).get("acc", 50.0))
         prev_gpqa = float((last_r.get("eval_gpqa_diamond") or {}).get("acc", 50.0))
-        n_aime_gen = int(max(16000, min(30000, 20000 + (75.0 - prev_aime) * 160)))
-        n_gpqa_gen = int(max(16000, min(30000, 20000 + (75.0 - prev_gpqa) * 160)))
+        n_aime_gen = int(max(18000, min(36000, 24000 + (80.0 - prev_aime) * 200)))
+        n_gpqa_gen = int(max(18000, min(36000, 24000 + (80.0 - prev_gpqa) * 200)))
         log(f"Adaptive AIME/GPQA volume (prev AIME={prev_aime}%, GPQA={prev_gpqa}%): n_aime={n_aime_gen:,}, n_gpqa={n_gpqa_gen:,}")
 
     aime_gpqa_items = generate_aime_gpqa_train_corpus(
@@ -363,6 +365,11 @@ def main() -> None:
             orig_b = args.batch_size
             args.batch_size = 20
             args.steps = int(args.steps * (orig_b / 20.0))
+
+    # Ensure >= 5,600 steps when corpus exceeds 115k packed rows so every AIME/GPQA/Raven item gets >1.0 full epoch!
+    if n_rows > 115000 and args.steps < 5600 and args.batch_size <= 20:
+        args.steps = 5600
+        log(f"  [Full-Epoch Coverage] Auto-scaled steps -> {args.steps} for {n_rows:,} packed rows (~1.0x epoch coverage!)")
 
     B_g, T_g = args.batch_size, 255
     lr_tensor = torch.tensor(args.lr, device=device, dtype=torch.float32)
@@ -484,9 +491,9 @@ def main() -> None:
     model.olde.n_steps = 4
     model.olde.dt = 0.08
 
-    # 200-step K=8 Depth Consolidation Tail with cosine LR decay + SWA tail weight averaging!
+    # 240-step K=8 Depth Consolidation Tail with cosine LR decay + SWA tail weight averaging!
     if args.k_loops < args.eval_k:
-        tail_steps = 200
+        tail_steps = 240
         log(f"  [Depth Consolidation + SWA] Running {tail_steps}-step K={args.eval_k} cosine tail (B=16) with SWA averaging...")
         tail_opt = torch.optim.AdamW(model.parameters(), lr=args.lr_min * 0.6, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
         model.train()
@@ -556,7 +563,7 @@ def main() -> None:
     )
     ag_outs = generate_answers_batch(
         model, tokenizer, ag_prompts, device,
-        max_new=185, temperature=0.0, k_loops=args.eval_k, use_bf16=use_bf16, batch_size=24,
+        max_new=220, temperature=0.0, k_loops=args.eval_k, use_bf16=use_bf16, batch_size=24,
     )
     n_a = len(aime_eval_items)
     n_g = len(gpqa_eval_items)

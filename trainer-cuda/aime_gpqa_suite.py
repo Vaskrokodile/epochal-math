@@ -33,6 +33,14 @@ from math_curriculum import _fmt, extract_answer_tag
 # 12 AIME-2026 Olympiad Math Families (Exact 000-999 Integer Answers)
 # =============================================================================
 
+def _atomic_mul_str(a: int, b: int) -> str:
+    """Compact atomic 2-digit multiplication trace so 35M-phys models never slip on products."""
+    if a < 10 or b < 10 or a % 10 == 0 or b % 10 == 0:
+        return f"{a}*{b}={a*b}"
+    t, o = (a // 10) * 10, a % 10
+    return f"{a}*{b}={t}*{b}+{o}*{b}={t*b}+{o*b}={a*b}"
+
+
 def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
     if kind == "vieta_power":
         b = rng.randint(3, 14)
@@ -43,15 +51,19 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
             two_c = 2 * c
             val = (b2 - two_c) % 1000
             prompt = f"AIME: Let r and s be the roots of x^2 - {b}*x + {c} = 0. Find r^2 + s^2."
-            thought = f"Vieta: r+s={b}, r*s={c}. (r+s)^2={b}*{b}={b2}, 2*r*s={two_c}. r^2+s^2={b2}-{two_c}={val}."
+            thought = f"Vieta: r+s={b}, r*s={c}. {_atomic_mul_str(b, b)}; 2*{c}={two_c}. {b2}-{two_c}={val}."
         else:
             b2 = b * b
             b3 = b2 * b
-            t2 = 3 * b * c
+            bc = b * c
+            t2 = 3 * bc
             diff = b3 - t2
             val = diff % 1000
             prompt = f"AIME: Let r and s be the roots of x^2 - {b}*x + {c} = 0. Find (r^3 + s^3) mod 1000."
-            thought = f"Vieta: r+s={b}, r*s={c}. {b}^2={b2}, {b}^3={b2}*{b}={b3}; 3*r*s*(r+s)=3*{c}*{b}={t2}. {b3}-{t2}={diff}, mod 1000={val}."
+            thought = (
+                f"Vieta: r+s={b}, r*s={c}. {b}^2={b2}, {b}^3={b2}*{b}={b3}; "
+                f"r*s*(r+s)={c}*{b}={bc}, 3*{bc}={t2}. {b3}-{t2}={diff}, mod 1000={val}."
+            )
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "stars_bars":
@@ -64,10 +76,11 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         prompt = f"AIME: How many positive integer tuples solve {vars_s} = {n}? Give the answer mod 1000."
         if k == 3:
             num = m * (m - 1)
-            thought = f"Stars and Bars: C({m},2) = ({m}*{m-1})/2 = {num}/2 = {comb_v}, mod 1000 = {val}."
+            thought = f"Stars & Bars: C({m},2)=({m}*{m-1})/2. {_atomic_mul_str(m, m-1)}; {num}/2={comb_v}, mod 1000={val}."
         else:
-            num = m * (m - 1) * (m - 2)
-            thought = f"Stars and Bars: C({m},3) = ({m}*{m-1}*{m-2})/6 = {num}/6 = {comb_v}, mod 1000 = {val}."
+            p1 = m * (m - 1)
+            num = p1 * (m - 2)
+            thought = f"Stars & Bars: C({m},3)=({m}*{m-1}*{m-2})/6. {_atomic_mul_str(m, m-1)}; {p1}*{m-2}={num}; {num}/6={comb_v}, mod 1000={val}."
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "incl_excl":
@@ -86,23 +99,21 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         p = rng.choice([2, 3, 5, 7])
         n = rng.randint(25, 450)
         total = 0
-        pk = p
+        cur_q = n // p
         terms = []
         running = []
-        while pk <= n:
-            t = n // pk
-            terms.append(f"{n}//{pk}={t}")
+        while cur_q > 0:
+            terms.append(f"//{p}={cur_q}")
             prev = total
-            total += t
+            total += cur_q
             if prev > 0:
-                running.append(f"{prev}+{t}={total}")
-            pk *= p
+                running.append(f"{prev}+{cur_q}={total}")
+            cur_q //= p
         prompt = f"AIME: Find the largest integer k such that {p}^k divides {n}!."
         thought = f"Legendre v_{p}({n}!): " + ", ".join(terms) + "; sum: " + ", ".join(running) + f" -> {total}."
         return _fmt(prompt, thought, str(total), "aime")
 
     if kind == "power_of_point":
-        # Intersecting chords AP * PB = CP * PD with exact integer answer!
         cp = rng.randint(3, 24)
         pd = rng.randint(3, 24)
         prod = cp * pd
@@ -112,41 +123,46 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         ap = rng.choice(divs)
         pb = prod // ap
         prompt = f"AIME: Chords AB and CD of a circle intersect at P. If AP = {ap}, CP = {cp}, and PD = {pd}, find PB."
-        thought = f"By Power of a Point, AP * PB = CP * PD -> {ap} * PB = {cp} * {pd} = {prod}. Thus PB = {prod} / {ap} = {pb}."
+        thought = f"Power of a Point: {ap}*PB = {_atomic_mul_str(cp, pd)}. PB = {prod}/{ap} = {pb}."
         return _fmt(prompt, thought, str(pb), "aime")
 
     if kind == "angle_bisector":
-        # Triangle ABC, angle bisector AD hits BC at D: BD/DC = AB/AC -> find m + n for BD = m/n!
         ab = rng.randint(5, 25)
         ac = rng.randint(5, 25)
         bc = rng.randint(6, 30)
         if ab == ac:
             return None
-        frac = Fraction(bc * ab, ab + ac)
-        val = frac.numerator + frac.denominator
+        num_raw = bc * ab
+        den_raw = ab + ac
+        g = math.gcd(num_raw, den_raw)
+        m, n = num_raw // g, den_raw // g
+        val = m + n
         if val >= 1000:
             return None
         prompt = f"AIME: In triangle ABC, AB = {ab}, AC = {ac}, BC = {bc}. The angle bisector of A meets BC at D. If BD = m/n in lowest terms, find m + n."
-        thought = f"Angle Bisector Theorem: BD/DC = AB/AC = {ab}/{ac}, so BD = BC * {ab}/({ab}+{ac}) = {bc*ab}/{ab+ac} = {frac.numerator}/{frac.denominator}. Thus m+n = {frac.numerator}+{frac.denominator} = {val}."
+        thought = (
+            f"Angle Bisector: den={ab}+{ac}={den_raw}, num={_atomic_mul_str(bc, ab)}. "
+            f"gcd({num_raw},{den_raw})={g} -> {m}/{n}. m+n={m}+{n}={val}."
+        )
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "shoelace_area":
-        # Triangle with vertices (0,0), (x1, y1), (x2, y2), find 2*Area!
         x1, y1 = rng.randint(2, 20), rng.randint(1, 18)
         x2, y2 = rng.randint(1, 18), rng.randint(2, 20)
-        det = abs(x1 * y2 - y1 * x2)
+        p1, p2 = x1 * y2, y1 * x2
+        det = abs(p1 - p2)
         if det == 0 or det >= 999:
             return None
         prompt = f"AIME: Find twice the area of the triangle with vertices (0, 0), ({x1}, {y1}), and ({x2}, {y2})."
-        thought = f"By Shoelace determinant, 2*Area = |x1*y2 - y1*x2| = |{x1}*{y2} - {y1}*{x2}| = |{x1*y2} - {y1*x2}| = {det}."
+        thought = f"Shoelace: {_atomic_mul_str(x1, y2)}; {_atomic_mul_str(y1, x2)}. |{p1}-{p2}|={det}."
         return _fmt(prompt, thought, str(det), "aime")
 
     if kind == "divisor_count":
         a, b, c = rng.randint(1, 5), rng.randint(1, 4), rng.randint(0, 3)
-        n = (2 ** a) * (3 ** b) * (5 ** c)
         tau = (a + 1) * (b + 1) * (c + 1)
         prompt = f"AIME: Find the number of positive integer divisors of n = 2^{a} * 3^{b} * 5^{c}."
-        thought = f"Divisor count tau(n) = ({a}+1)*({b}+1)*({c}+1) = {a+1}*{b+1}*{c+1} = {tau}."
+        p12 = (a + 1) * (b + 1)
+        thought = f"tau(n)=({a}+1)*({b}+1)*({c}+1)={a+1}*{b+1}*{c+1}={p12}*{c+1}={tau}."
         return _fmt(prompt, thought, str(tau), "aime")
 
     if kind == "linear_recurrence":
@@ -154,27 +170,33 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         c1, c2 = rng.randint(1, 3), rng.randint(1, 3)
         k = rng.randint(4, 7)
         seq = [a0, a1]
-        trace = [f"a_0={a0}", f"a_1={a1}"]
+        trace = [f"a0={a0}", f"a1={a1}"]
         for idx in range(2, k + 1):
-            nxt = c1 * seq[-1] + c2 * seq[-2]
+            t1, t2 = c1 * seq[-1], c2 * seq[-2]
+            nxt = t1 + t2
             seq.append(nxt)
-            trace.append(f"a_{idx}={c1}*{seq[-2]}+{c2}*{seq[-3]}={nxt}")
+            trace.append(f"a{idx}={t1}+{t2}={nxt}")
         val = seq[-1] % 1000
         prompt = f"AIME: A sequence satisfies a_0 = {a0}, a_1 = {a1}, and a_n = {c1}*a_(n-1) + {c2}*a_(n-2). Find a_{k} mod 1000."
-        thought = "Iterate recurrence: " + ", ".join(trace) + f". Result mod 1000 = {val}."
+        thought = "Recur: " + ", ".join(trace) + f". mod 1000={val}."
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "urn_prob_mn":
         r = rng.randint(2, 12)
         b = rng.randint(2, 12)
         tot = r + b
-        # Probability of drawing 2 red balls without replacement = C(r,2) / C(tot,2)
-        frac = Fraction(r * (r - 1), tot * (tot - 1))
-        val = frac.numerator + frac.denominator
+        num_raw = r * (r - 1)
+        den_raw = tot * (tot - 1)
+        g = math.gcd(num_raw, den_raw)
+        m, n = num_raw // g, den_raw // g
+        val = m + n
         if val >= 1000:
             return None
         prompt = f"AIME: An urn holds {r} red and {b} blue balls. Two balls are drawn without replacement. If the probability both are red is m/n in lowest terms, find m + n."
-        thought = f"P(2 red) = ({r}/{tot}) * ({r-1}/{tot-1}) = {r*(r-1)}/{tot*(tot-1)} = {frac.numerator}/{frac.denominator}. Then m + n = {frac.numerator} + {frac.denominator} = {val}."
+        thought = (
+            f"tot={r}+{b}={tot}. num={r}*{r-1}={num_raw}, den={_atomic_mul_str(tot, tot-1)}. "
+            f"gcd({num_raw},{den_raw})={g} -> {m}/{n}. m+n={m}+{n}={val}."
+        )
         return _fmt(prompt, thought, str(val), "aime")
 
     if kind == "base_digits":
@@ -182,34 +204,37 @@ def _gen_one_aime(rng: random.Random, kind: str) -> Optional[Dict]:
         n = rng.randint(30, 500)
         tmp = n
         digits = []
+        steps = []
         while tmp > 0:
-            tmp, rem = divmod(tmp, b)
+            q, rem = divmod(tmp, b)
+            steps.append(f"{tmp}={b}*{q}+{rem}")
             digits.append(rem)
+            tmp = q
         digits.reverse()
         s_dig = sum(digits)
-        rep = "".join(str(d) for d in digits)
         prompt = f"AIME: Express {n} in base {b} and find the sum of its base-{b} digits."
-        thought = f"Repeated division by {b} gives {n}_10 = {rep}_{b}. Digit sum = {'+'.join(str(d) for d in digits)} = {s_dig}."
+        thought = "Divmod: " + "; ".join(steps) + f". Sum {'+'.join(str(d) for d in digits)}={s_dig}."
         return _fmt(prompt, thought, str(s_dig), "aime")
 
     if kind == "am_gm_cauchy":
         if rng.random() < 0.5:
-            # Min of a*x + b/x for x > 0 where a*b is a perfect square k^2!
             a = rng.randint(1, 12)
             m = rng.randint(2, 18)
             b = a * m * m
-            val = 2 * a * m
+            am = a * m
+            val = 2 * am
             prompt = f"AIME: Find the minimum value of f(x) = {a}*x + {b}/x for x > 0."
-            thought = f"By AM-GM, {a}*x + {b}/x >= 2*sqrt({a}*{b}) = 2*sqrt({a*b}) = 2*{a*m} = {val} (attained at x = {m})."
+            thought = f"AM-GM: b/a={b}/{a}={m*m}={m}^2 -> x={m}. min=2*{a}*{m}=2*{am}={val}."
         else:
-            # Max of (a*x + b*y)^2 on x^2 + y^2 = R^2 by Cauchy-Schwarz!
             a, b = rng.randint(2, 12), rng.randint(2, 12)
             R = rng.randint(2, 5)
-            val = (a * a + b * b) * (R * R)
+            s_ab = a * a + b * b
+            r2 = R * R
+            val = s_ab * r2
             if val >= 1000:
                 return None
-            prompt = f"AIME: Given x^2 + y^2 = {R*R}, find the maximum value of ({a}*x + {b}*y)^2."
-            thought = f"By Cauchy-Schwarz, ({a}*x + {b}*y)^2 <= ({a}^2 + {b}^2)*(x^2 + y^2) = ({a*a}+{b*b})*{R*R} = {a*a+b*b}*{R*R} = {val}."
+            prompt = f"AIME: Given x^2 + y^2 = {r2}, find the maximum value of ({a}*x + {b}*y)^2."
+            thought = f"Cauchy: {a}^2+{b}^2={a*a}+{b*b}={s_ab}. max={_atomic_mul_str(s_ab, r2)}."
         return _fmt(prompt, thought, str(val), "aime")
 
     return None
@@ -233,7 +258,18 @@ def _format_mcq(rng: random.Random, question: str, thought: str, correct_str: st
     ans_letter = letters[opts.index(correct_str)]
     opt_lines = " ".join(f"({l}) {o}" for l, o in zip(letters, opts))
     prompt = f"GPQA: {question} {opt_lines}"
-    full_thought = f"{thought} Match ({ans_letter}) {correct_str}. Choice ({ans_letter})."
+    # CAUSAL OPTION-SCAN CoT (compact so 100% of A/B/C/D options fit inside pack_len=256 with ZERO truncation!):
+    # Scans (A),(B),(C),(D) sequentially so causal attention only needs 1-hop copy + equality check!
+    scan_parts = []
+    for l, o in zip(letters, opts):
+        if l == ans_letter:
+            scan_parts.append(f"{l}:{o}=OK")
+            break
+        else:
+            # Keep first word/value of distractor compact so long strings stay well under 256 tokens
+            short_o = o.split(",")[0].split(" ")[0]
+            scan_parts.append(f"{l}:{short_o}!=x")
+    full_thought = f"{thought} Scan: " + " ".join(scan_parts) + f" -> {ans_letter}."
     return _fmt(prompt, full_thought, ans_letter, "gpqa")
 
 

@@ -666,23 +666,30 @@ def main() -> None:
     }
     state["rounds_history"].append(round_summary)
 
-    # Always save latest rolling checkpoint for continuous Chinchilla progression
-    save_checkpoint(ckpt_path, model, base_snapshot, tokenizer, {
-        "stage": f"topos_latent_round_{r_num}",
-        "arch": p_info["name"],
-        "enable_topos_latent": True,
-        "olde_n_osc": 384,
-        "physical_params": p_info["total_params"],
-        "effective_params": p_info["effective_total_params"],
-        "round": r_num,
-        "cumulative_tokens": state["cumulative_tokens"],
-        "overall_acc_40": best_of_k["overall_acc"],
-        "unseen_acc_40": best_of_k["unseen_acc"],
-        "epochal14_acc": best_of_k["epochal14_acc"],
-        "aime_acc": aime_acc,
-        "gpqa_acc": gpqa_acc,
-        "raven_acc": raven_acc,
-    })
+    # Auto-rollback protection: NEVER overwrite rolling checkpoint if a round suffers >12% catastrophic drop!
+    prev_overall = 0.0
+    if state.get("rounds_history") and len(state["rounds_history"]) >= 2:
+        prev_ev = state["rounds_history"][-2].get("eval_k8") or {}
+        prev_overall = float(prev_ev.get("overall_acc", 0.0))
+    if best_of_k["overall_acc"] >= prev_overall - 12.0 or prev_overall == 0.0:
+        save_checkpoint(ckpt_path, model, base_snapshot, tokenizer, {
+            "stage": f"topos_latent_round_{r_num}",
+            "arch": p_info["name"],
+            "enable_topos_latent": True,
+            "olde_n_osc": 384,
+            "physical_params": p_info["total_params"],
+            "effective_params": p_info["effective_total_params"],
+            "round": r_num,
+            "cumulative_tokens": state["cumulative_tokens"],
+            "overall_acc_40": best_of_k["overall_acc"],
+            "unseen_acc_40": best_of_k["unseen_acc"],
+            "epochal14_acc": best_of_k["epochal14_acc"],
+            "aime_acc": aime_acc,
+            "gpqa_acc": gpqa_acc,
+            "raven_acc": raven_acc,
+        })
+    else:
+        log(f"  [SAFETY ROLLBACK GUARD] Round {r_num} ({best_of_k['overall_acc']}%) dropped >12% below prev ({prev_overall}%) — keeping prior healthy checkpoint intact!")
 
     # Promote to epochal_best.pt whenever we set a new accuracy record!
     if best_of_k["overall_acc"] >= state["best_overall_40"]:

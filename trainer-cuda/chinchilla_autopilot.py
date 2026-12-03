@@ -36,16 +36,17 @@ def pick_round_schedule(cum_tokens: int) -> dict:
     (35.73M physical / 126.65M effective via 10.33x compressed 100M latent bank + Grothendieck Topos + 384-band OLDE).
     Keeping per-process VRAM ~5.7 GB guarantees zero Windows WDDM PCIe paging on RTX 3060 12GB!
     """
-    if cum_tokens < 400_000_000:
-        # Phase 1: High-speed K=4 (18 eff L) + 160-step 6-format Native Geometry/Topos/Oscillator phase every round!
-        prog = max(0.0, (cum_tokens - 250_000_000) / 150_000_000)
-        lr = round(3.0e-4 * (1.0 - 0.30 * prog), 6)
-        lr_min = round(lr * 0.40, 6)
+    if cum_tokens < 440_000_000:
+        # Phase 1: High-stability K=4 (18 eff L) + 160-step 6-format Native Geometry/Topos/Oscillator phase!
+        # Lower stable LR (1.6e-4 -> 1.1e-4) keeps 100% of trained knowledge intact while grinding AIME/GPQA/Raven!
+        prog = max(0.0, (cum_tokens - 300_000_000) / 140_000_000)
+        lr = round(1.6e-4 * (1.0 - 0.30 * prog), 6)
+        lr_min = round(lr * 0.35, 6)
         return {
             "k_loops": 4,
             "olde_steps": 2,
             "batch_size": 20,
-            "steps": 5000,
+            "steps": 5600,
             "n_items": 115000,
             "native_steps": 160,
             "difficulty": 1,

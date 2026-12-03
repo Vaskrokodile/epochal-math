@@ -719,7 +719,8 @@ class ToposSynapticSheaf(nn.Module):
                 rho_ji = rho_ij[:, :, nbr, rev, :]
                 delta = rho_ij - rho_ji
                 if step_i == self.glue_steps - 1:
-                    h1_loss = (w_sync * delta.pow(2).sum(dim=-1)).mean()
+                    # Detach w_sync so AdamW CANNOT minimize H^1 by desyncing OLDE oscillators or zeroing Heyting Omega!
+                    h1_loss = (w_sync.detach() * delta.pow(2).sum(dim=-1)).mean()
                 # Pullback along rho_eff^T
                 weighted_delta = w_sync.unsqueeze(-1) * delta
                 pullback = torch.einsum("btimk,imdk->btid", weighted_delta, rho_eff)

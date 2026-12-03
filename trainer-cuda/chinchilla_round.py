@@ -267,14 +267,14 @@ def main() -> None:
         difficulty_boost=args.difficulty,
         tier_boosts=tier_boosts,
     )
-    # Adaptive AIME-2026 & GPQA-Diamond scaling based on previous round's frontier scores!
+    # Adaptive AIME-2026 & GPQA-Diamond scaling (balanced 22k-28k each so core 40-set math stays >=72-76% intact!)
     n_aime_gen, n_gpqa_gen = 24000, 24000
     if state.get("rounds_history"):
         last_r = state["rounds_history"][-1]
         prev_aime = float((last_r.get("eval_aime_2026") or {}).get("acc", 50.0))
         prev_gpqa = float((last_r.get("eval_gpqa_diamond") or {}).get("acc", 50.0))
-        n_aime_gen = int(max(18000, min(36000, 24000 + (80.0 - prev_aime) * 200)))
-        n_gpqa_gen = int(max(18000, min(36000, 24000 + (80.0 - prev_gpqa) * 200)))
+        n_aime_gen = int(max(18000, min(28000, 22000 + (75.0 - prev_aime) * 100)))
+        n_gpqa_gen = int(max(18000, min(28000, 22000 + (75.0 - prev_gpqa) * 100)))
         log(f"Adaptive AIME/GPQA volume (prev AIME={prev_aime}%, GPQA={prev_gpqa}%): n_aime={n_aime_gen:,}, n_gpqa={n_gpqa_gen:,}")
 
     aime_gpqa_items = generate_aime_gpqa_train_corpus(
@@ -286,7 +286,7 @@ def main() -> None:
     n_raven_gen = 16000
     if state.get("rounds_history"):
         prev_raven = float((state["rounds_history"][-1].get("eval_raven_topos") or {}).get("acc", 50.0))
-        n_raven_gen = int(max(14000, min(26000, 16000 + (80.0 - prev_raven) * 140)))
+        n_raven_gen = int(max(14000, min(20000, 15000 + (75.0 - prev_raven) * 80)))
     raven_items = generate_raven_topos_train_corpus(
         round_idx=r_num,
         n_items=n_raven_gen,
@@ -666,12 +666,14 @@ def main() -> None:
     }
     state["rounds_history"].append(round_summary)
 
-    # Auto-rollback protection: NEVER overwrite rolling checkpoint if a round suffers >12% catastrophic drop!
-    prev_overall = 0.0
+    # Auto-rollback protection: NEVER overwrite rolling checkpoint if a round drops >8% below recent healthy peak!
+    recent_peak = 0.0
     if state.get("rounds_history") and len(state["rounds_history"]) >= 2:
-        prev_ev = state["rounds_history"][-2].get("eval_k8") or {}
-        prev_overall = float(prev_ev.get("overall_acc", 0.0))
-    if best_of_k["overall_acc"] >= prev_overall - 12.0 or prev_overall == 0.0:
+        recent_peak = max(
+            float((r.get("eval_k8") or {}).get("overall_acc", 0.0))
+            for r in state["rounds_history"][-5:-1]
+        )
+    if best_of_k["overall_acc"] >= recent_peak - 8.0 or recent_peak == 0.0:
         save_checkpoint(ckpt_path, model, base_snapshot, tokenizer, {
             "stage": f"topos_latent_round_{r_num}",
             "arch": p_info["name"],
@@ -689,7 +691,7 @@ def main() -> None:
             "raven_acc": raven_acc,
         })
     else:
-        log(f"  [SAFETY ROLLBACK GUARD] Round {r_num} ({best_of_k['overall_acc']}%) dropped >12% below prev ({prev_overall}%) — keeping prior healthy checkpoint intact!")
+        log(f"  [SAFETY ROLLBACK GUARD] Round {r_num} ({best_of_k['overall_acc']}%) dropped >8% below recent peak ({recent_peak}%) — keeping prior healthy checkpoint intact!")
 
     # Promote to epochal_best.pt whenever we set a new accuracy record!
     if best_of_k["overall_acc"] >= state["best_overall_40"]:

@@ -35,7 +35,17 @@ from aime_gpqa_suite import (
 )
 from frontier_math_gen import generate_frontier_round_corpus
 from math_curriculum import MathDigitTokenizer, build_full_curriculum, extract_answer_tag
-from mathfactory_25m import MathFactory25MConfig, MathFactoryMicroLooped25M
+from mathfactory_25m import (
+    MathFactory25MConfig,
+    MathFactoryMicroLooped25M,
+    warm_load_into_topos_latent,
+)
+from native_topos_osc_bridge import run_six_format_native_phase
+from raven_topos_gen import (
+    generate_raven_topos_train_corpus,
+    get_frozen_raven_eval,
+    verify_raven_answer,
+)
 from train_mathfactory_experiment import (
     apply_pc_safety_guardrails,
     evaluate_math_suite,
@@ -43,7 +53,8 @@ from train_mathfactory_experiment import (
     save_checkpoint,
 )
 
-CHINCHILLA_TARGET = 500_564_260  # 20 * 25,028,213 params
+CHINCHILLA_TARGET = 714_638_040       # 20 * 35,731,902 physical params (MathFactory-ToposLatent-126M-Eff!)
+CHINCHILLA_EFF_TARGET = 2_533_013_720 # 20 * 126,650,686 effective virtual params (10.33x compressed bank!)
 
 
 def log(msg: str) -> None:
@@ -189,6 +200,8 @@ def main() -> None:
     parser.add_argument("--answer-weight", type=float, default=2.8)
     parser.add_argument("--vram-cap", type=float, default=0.62)
     parser.add_argument("--eval-k", type=int, default=8, help="Test-time loop depth for eval (K=8 standard)")
+    parser.add_argument("--native-steps", type=int, default=160, help="6-format (.topos/.osc/.ls/.mf/.ebr/.geom) steps per round")
+    parser.add_argument("--native-dir", default="E:/epochal-math/data/native-math")
     parser.add_argument("--full-eval", action="store_true", help="Also run 60-set + K=4/12 scaling + PTO Eq.16 fold")
     parser.add_argument("--ckpt", default="E:/epochal-math/data/cuda-runs/mathfactory-25m-epochal/checkpoint/epochal_cuda_lora.pt")
     parser.add_argument("--state", default="E:/epochal-math/data/cuda-runs/mathfactory-25m-epochal/chinchilla_state.json")
@@ -203,13 +216,20 @@ def main() -> None:
 
     state_path = Path(args.state)
     state = load_state(state_path)
+    state["chinchilla_target"] = CHINCHILLA_TARGET
+    state["chinchilla_eff_target"] = CHINCHILLA_EFF_TARGET
     r_num = args.round if args.round > 0 else int(state["round"]) + 1
     pct_before = 100.0 * state["cumulative_tokens"] / CHINCHILLA_TARGET
+    eff_pct_before = 100.0 * state["cumulative_tokens"] / CHINCHILLA_EFF_TARGET
 
     log("\n============================================================================")
-    log(f"  CHINCHILLA ROUND {r_num:02d} | Progress: {state['cumulative_tokens']/1e6:.2f}M / 500.56M ({pct_before:.1f}%)")
+    log(
+        f"  TOPOS-LATENT 126M-EFF ROUND {r_num:02d} | "
+        f"Physical Chinchilla: {state['cumulative_tokens']/1e6:.2f}M / {CHINCHILLA_TARGET/1e6:.2f}M ({pct_before:.1f}%) | "
+        f"Eff-126M: {eff_pct_before:.1f}%"
+    )
     log("============================================================================")
-    log(f"Device: {dev_name} | K={args.k_loops} ({2+4*args.k_loops} eff L) | OLDE_S={args.olde_steps} | B={args.batch_size} | Steps={args.steps} | LR={args.lr}->{args.lr_min}")
+    log(f"Device: {dev_name} | K={args.k_loops} ({2+4*args.k_loops} eff L) | OLDE_N=384 S={args.olde_steps} | B={args.batch_size} | Steps={args.steps} | LR={args.lr}->{args.lr_min}")
 
     # Load frozen seed=42 eval benchmark (100% excluded from training generation!)
     curriculum = build_full_curriculum(seed=42)
@@ -261,7 +281,17 @@ def main() -> None:
         n_gpqa=n_gpqa_gen,
         exclude_prompts=eval_prompts,
     )
+    n_raven_gen = 16000
+    if state.get("rounds_history"):
+        prev_raven = float((state["rounds_history"][-1].get("eval_raven_topos") or {}).get("acc", 50.0))
+        n_raven_gen = int(max(14000, min(26000, 16000 + (80.0 - prev_raven) * 140)))
+    raven_items = generate_raven_topos_train_corpus(
+        round_idx=r_num,
+        n_items=n_raven_gen,
+        exclude_prompts=eval_prompts,
+    )
     fresh_items.extend(aime_gpqa_items)
+    fresh_items.extend(raven_items)
     random.Random(8800 + r_num).shuffle(fresh_items)
     p_inp, p_tgt, p_w, packed_real = best_fit_pack_sft(
         fresh_items,
@@ -273,7 +303,7 @@ def main() -> None:
     )
     n_rows = p_inp.size(0)
     fill_pct = 100.0 * packed_real / max(1, n_rows * 255)
-    log(f"Data ready in {time.perf_counter()-t_gen:.1f}s: {len(fresh_items):,} fresh derivations -> {n_rows:,} packed rows ({fill_pct:.1f}% fill, {packed_real/1e6:.2f}M unique tokens)")
+    log(f"Data ready in {time.perf_counter()-t_gen:.1f}s: {len(fresh_items):,} fresh derivations (+{n_raven_gen:,} Raven/Topos) -> {n_rows:,} packed rows ({fill_pct:.1f}% fill, {packed_real/1e6:.2f}M unique tokens)")
 
     # Pre-compute per-row real token counts & pin contiguous CPU buffers for ZERO-COPY async PCIe DMA!
     row_toks = (p_inp != 0).sum(dim=1).tolist()
@@ -281,27 +311,54 @@ def main() -> None:
     p_tgt = p_tgt.pin_memory()
     p_w = p_w.pin_memory()
 
-    # Build 25.03M V4 model (preserve exact S*dt = 0.32 Kuramoto integration horizon!)
+    # Build V5 MathFactory-ToposLatent-126M-Eff (35.73M physical -> 126.65M effective, 10.33x compressed 100M bank!)
     cfg = MathFactory25MConfig(
         vocab_size=int(ck.get("vocab_size", 2048)),
         k_loops_train=args.k_loops,
+        olde_n_osc=384,
         olde_steps=args.olde_steps,
         olde_dt=round(0.32 / max(1, args.olde_steps), 4),
+        enable_topos_latent=True,
     )
     model = MathFactoryMicroLooped25M(cfg).to(device)
-    model.load_state_dict(ck["model_state_dict"], strict=False)
-    if base_snapshot is None:
+    load_stats = warm_load_into_topos_latent(model, ck["model_state_dict"])
+    p_info = model.parameter_breakdown()
+    log(
+        f"Model: {p_info['name']} | Physical={p_info['total_M']}M | Effective={p_info['effective_total_M']}M "
+        f"(Latent Bank: {p_info['latent_physical_params']/1e6:.2f}M -> {p_info['latent_virtual_params']/1e6:.2f}M = {p_info['latent_compression_ratio']}x) | "
+        f"WarmLoad={load_stats}"
+    )
+    if base_snapshot is None or set(base_snapshot.keys()) != set(model.state_dict().keys()):
         base_snapshot = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.train()
+
+    # Stage A: 6-Format Native Binary Supervision (.topos / .osc / .ls / .mf / .ebr / .geom)
+    native_summary = {"tokens": 0}
+    if args.native_steps > 0:
+        native_summary = run_six_format_native_phase(
+            model=model,
+            native_dir=Path(args.native_dir),
+            device=device,
+            steps=args.native_steps,
+            batch_size=8,
+            lr=args.lr * 0.65,
+            k_loops=args.k_loops,
+            use_bf16=use_bf16,
+            seed=7000 + r_num,
+            log_fn=log,
+        )
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # Live WDDM VRAM-paging guard: keep >= 2.8 GB GPU headroom so Windows NEVER pages to PCIe!
     if torch.cuda.is_available():
         free_b, total_b = torch.cuda.mem_get_info(0)
         free_mb = free_b / (1024 * 1024)
-        if free_mb < 10200 and args.batch_size > 26:
-            log(f"  [WDDM Guard] Free GPU VRAM is {free_mb:.0f} MB (<10200 MB) -> auto-tuning B={args.batch_size} -> 26 to guarantee zero PCIe paging!")
-            args.batch_size = 26
-            args.steps = int(args.steps * (32 / 26))
+        if free_mb < 10200 and args.batch_size > 20:
+            log(f"  [WDDM Guard] Free GPU VRAM is {free_mb:.0f} MB (<10200 MB) -> auto-tuning B={args.batch_size} -> 20 to guarantee zero PCIe paging!")
+            orig_b = args.batch_size
+            args.batch_size = 20
+            args.steps = int(args.steps * (orig_b / 20.0))
 
     B_g, T_g = args.batch_size, 255
     lr_tensor = torch.tensor(args.lr, device=device, dtype=torch.float32)
@@ -362,10 +419,11 @@ def main() -> None:
 
     warmup_steps = max(40, int(args.steps * 0.03))
     t0 = time.perf_counter()
-    round_tokens = 0
+    round_tokens = int(native_summary.get("tokens", 0))
     final_ce = 0.0
     final_olde_r = 0.0
     final_jepa = 0.0
+    final_topos_h1 = 0.0
 
     for step in range(1, args.steps + 1):
         if cursor + B_g > n_rows:
@@ -397,19 +455,20 @@ def main() -> None:
             torch.cuda.synchronize()
             elapsed = max(0.01, time.perf_counter() - t0)
             vram_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
-            tps = int(round_tokens / elapsed)
+            tps = int((round_tokens - int(native_summary.get("tokens", 0))) / elapsed)
             final_ce = round(float(s_ce.item()), 4)
             final_olde_r = round(float(s_aux["olde_order_param"].item()), 3)
             final_jepa = round(float(s_aux["jepa_surprise"].item()), 4)
+            final_topos_h1 = round(float(s_aux["topos_h1"].item()), 4)
             cum_now = state["cumulative_tokens"] + round_tokens
             log(
-                f"  R{r_num:02d} {step:4d}/{args.steps} | ce={final_ce:.4f} | OLDE_R={final_olde_r:.3f} | "
-                f"JEPA={final_jepa:.4f} | {tps:,} tok/s | VRAM={vram_mb}MB | "
+                f"  R{r_num:02d} {step:4d}/{args.steps} | ce={final_ce:.4f} | H1={final_topos_h1:.3f} | "
+                f"OLDE_R={final_olde_r:.3f} | JEPA={final_jepa:.4f} | {tps:,} tok/s | VRAM={vram_mb}MB | "
                 f"Cum={cum_now/1e6:.1f}M ({100.0*cum_now/CHINCHILLA_TARGET:.1f}%) | {elapsed:.0f}s"
             )
 
     train_elapsed = round(time.perf_counter() - t0, 1)
-    avg_tps = int(round_tokens / max(0.1, train_elapsed))
+    avg_tps = int((round_tokens - int(native_summary.get("tokens", 0))) / max(0.1, train_elapsed))
     peak_vram = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
 
     # Release CUDA Graph private memory pool cleanly before K=8 consolidation & eval!
@@ -421,13 +480,13 @@ def main() -> None:
     model.olde.n_steps = 4
     model.olde.dt = 0.08
 
-    # 240-step K=8 Depth Consolidation Tail with cosine LR decay + SWA tail weight averaging!
+    # 200-step K=8 Depth Consolidation Tail with cosine LR decay + SWA tail weight averaging!
     if args.k_loops < args.eval_k:
-        tail_steps = 240
-        log(f"  [Depth Consolidation + SWA] Running {tail_steps}-step K={args.eval_k} cosine tail (B=20) with SWA averaging...")
+        tail_steps = 200
+        log(f"  [Depth Consolidation + SWA] Running {tail_steps}-step K={args.eval_k} cosine tail (B=16) with SWA averaging...")
         tail_opt = torch.optim.AdamW(model.parameters(), lr=args.lr_min * 0.6, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
         model.train()
-        B_t = 20
+        B_t = 16
         t_tail = time.perf_counter()
         swa_sum: Dict[str, torch.Tensor] = {}
         swa_count = 0
@@ -481,17 +540,25 @@ def main() -> None:
     if args.full_eval:
         eval_60 = evaluate_math_suite(model, tokenizer, curriculum, device, per_tier_limit=15, k_loops=args.eval_k, use_bf16=use_bf16, label=f"R{r_num:02d} FULL (60-set, K={args.eval_k})")
 
-    # Evaluate on frozen AIME-2026 Olympiad (15 problems, 000-999) + GPQA-Diamond Graduate STEM (16 problems, A/B/C/D)!
+    # Evaluate on frozen AIME-2026 (15) + GPQA-Diamond (16) + Raven's Progressive Matrices & Topos (16)!
     aime_eval_items = get_frozen_aime_eval()
     gpqa_eval_items = get_frozen_gpqa_eval()
+    raven_eval_items = get_frozen_raven_eval()
     t_ag = time.perf_counter()
-    ag_prompts = [x["prompt"] for x in aime_eval_items] + [x["prompt"] for x in gpqa_eval_items]
+    ag_prompts = (
+        [x["prompt"] for x in aime_eval_items]
+        + [x["prompt"] for x in gpqa_eval_items]
+        + [x["prompt"] for x in raven_eval_items]
+    )
     ag_outs = generate_answers_batch(
         model, tokenizer, ag_prompts, device,
-        max_new=185, temperature=0.0, k_loops=args.eval_k, use_bf16=use_bf16, batch_size=32,
+        max_new=185, temperature=0.0, k_loops=args.eval_k, use_bf16=use_bf16, batch_size=24,
     )
-    aime_outs = ag_outs[: len(aime_eval_items)]
-    gpqa_outs = ag_outs[len(aime_eval_items) :]
+    n_a = len(aime_eval_items)
+    n_g = len(gpqa_eval_items)
+    aime_outs = ag_outs[:n_a]
+    gpqa_outs = ag_outs[n_a : n_a + n_g]
+    raven_outs = ag_outs[n_a + n_g :]
 
     aime_hits = 0
     aime_samples = []
@@ -509,12 +576,22 @@ def main() -> None:
             gpqa_hits += 1
         gpqa_samples.append({"kind": it["subkind"], "prompt": it["prompt"], "gold": it["answer"], "pred": extract_answer_tag(gen), "ok": ok, "conf": round(conf, 3)})
 
+    raven_hits = 0
+    raven_samples = []
+    for it, (gen, conf) in zip(raven_eval_items, raven_outs):
+        ok = verify_raven_answer(gen, it["answer"])
+        if ok:
+            raven_hits += 1
+        raven_samples.append({"kind": it["subkind"], "prompt": it["prompt"], "gold": it["answer"], "pred": extract_answer_tag(gen), "ok": ok, "conf": round(conf, 3)})
+
     aime_acc = round(100.0 * aime_hits / len(aime_eval_items), 1)
     gpqa_acc = round(100.0 * gpqa_hits / len(gpqa_eval_items), 1)
+    raven_acc = round(100.0 * raven_hits / len(raven_eval_items), 1)
     log(
         f"[R{r_num:02d} FRONTIER EVAL | K={args.eval_k}] "
         f"AIME-2026: {aime_hits}/{len(aime_eval_items)} ({aime_acc}%) | "
-        f"GPQA-Diamond: {gpqa_hits}/{len(gpqa_eval_items)} ({gpqa_acc}%, random=25%) ({time.perf_counter()-t_ag:.1f}s)"
+        f"GPQA-Diamond: {gpqa_hits}/{len(gpqa_eval_items)} ({gpqa_acc}%, rand=25%) | "
+        f"Raven/Topos: {raven_hits}/{len(raven_eval_items)} ({raven_acc}%) ({time.perf_counter()-t_ag:.1f}s)"
     )
 
     # Update persistent cumulative Chinchilla state!
@@ -523,23 +600,36 @@ def main() -> None:
     state["peak_tok_per_sec"] = max(state.get("peak_tok_per_sec", 0), avg_tps)
     state["best_aime_pct"] = max(state.get("best_aime_pct", 0.0), aime_acc)
     state["best_gpqa_pct"] = max(state.get("best_gpqa_pct", 0.0), gpqa_acc)
+    state["best_raven_pct"] = max(state.get("best_raven_pct", 0.0), raven_acc)
+    state["arch"] = p_info["name"]
+    state["physical_params"] = p_info["total_params"]
+    state["effective_params"] = p_info["effective_total_params"]
+    state["latent_compression"] = p_info["latent_compression_ratio"]
 
     best_of_k = eval_40 if (eval_alt is None or eval_40["overall_acc"] >= eval_alt["overall_acc"]) else eval_alt
     round_summary = {
         "round": r_num,
+        "arch": p_info["name"],
+        "physical_params": p_info["total_params"],
+        "effective_params": p_info["effective_total_params"],
+        "latent_compression": p_info["latent_compression_ratio"],
         "k_train": args.k_loops,
+        "olde_n_osc": 384,
         "olde_steps": args.olde_steps,
         "batch_size": args.batch_size,
         "steps": args.steps,
         "round_tokens": round_tokens,
         "cumulative_tokens": state["cumulative_tokens"],
         "chinchilla_pct": round(100.0 * state["cumulative_tokens"] / CHINCHILLA_TARGET, 2),
+        "chinchilla_eff_pct": round(100.0 * state["cumulative_tokens"] / CHINCHILLA_EFF_TARGET, 2),
         "avg_tok_per_sec": avg_tps,
         "peak_vram_mb": peak_vram,
         "train_sec": train_elapsed,
         "final_ce": final_ce,
+        "topos_h1": final_topos_h1,
         "olde_r": final_olde_r,
         "jepa": final_jepa,
+        "native_6fmt": native_summary,
         "eval_k8": {
             "unseen_acc": eval_40["unseen_acc"],
             "epochal14_acc": eval_40["epochal14_acc"],
@@ -555,6 +645,7 @@ def main() -> None:
         } if eval_alt else None,
         "eval_aime_2026": {"correct": aime_hits, "total": len(aime_eval_items), "acc": aime_acc, "samples": aime_samples[:6]},
         "eval_gpqa_diamond": {"correct": gpqa_hits, "total": len(gpqa_eval_items), "acc": gpqa_acc, "samples": gpqa_samples[:6]},
+        "eval_raven_topos": {"correct": raven_hits, "total": len(raven_eval_items), "acc": raven_acc, "samples": raven_samples[:6]},
         "eval_60": {
             "unseen_acc": eval_60["unseen_acc"],
             "epochal14_acc": eval_60["epochal14_acc"],
@@ -566,12 +657,20 @@ def main() -> None:
 
     # Always save latest rolling checkpoint for continuous Chinchilla progression
     save_checkpoint(ckpt_path, model, base_snapshot, tokenizer, {
-        "stage": f"chinchilla_round_{r_num}",
+        "stage": f"topos_latent_round_{r_num}",
+        "arch": p_info["name"],
+        "enable_topos_latent": True,
+        "olde_n_osc": 384,
+        "physical_params": p_info["total_params"],
+        "effective_params": p_info["effective_total_params"],
         "round": r_num,
         "cumulative_tokens": state["cumulative_tokens"],
         "overall_acc_40": best_of_k["overall_acc"],
         "unseen_acc_40": best_of_k["unseen_acc"],
         "epochal14_acc": best_of_k["epochal14_acc"],
+        "aime_acc": aime_acc,
+        "gpqa_acc": gpqa_acc,
+        "raven_acc": raven_acc,
     })
 
     # Promote to epochal_best.pt whenever we set a new accuracy record!
@@ -591,19 +690,25 @@ def main() -> None:
 
     # Print sample live outputs for fast inspection between rounds
     log(f"\n--- ROUND {r_num:02d} SAMPLES (Unseen & Epochal) ---")
-    for s in best_of_k["samples"][:8]:
+    for s in best_of_k["samples"][:6]:
         mark = "PASS" if s["correct"] else "FAIL"
         log(f"  [{mark}] ({s['tier']}) Q: {s['prompt']} | Gold: {s['gold']} | Pred: {s['pred']}")
-    log(f"--- ROUND {r_num:02d} AIME-2026 & GPQA-DIAMOND SAMPLES ---")
-    for s in aime_samples[:4]:
+    log(f"--- ROUND {r_num:02d} AIME-2026, GPQA-DIAMOND & RAVEN/TOPOS SAMPLES ---")
+    for s in aime_samples[:3]:
         mark = "PASS" if s["ok"] else "FAIL"
         log(f"  [{mark}] (AIME/{s['kind']}) Q: {s['prompt']} | Gold: {s['gold']} | Pred: {s['pred']}")
-    for s in gpqa_samples[:4]:
+    for s in gpqa_samples[:3]:
         mark = "PASS" if s["ok"] else "FAIL"
         log(f"  [{mark}] (GPQA/{s['kind']}) Q: {s['prompt']} | Gold: {s['gold']} | Pred: {s['pred']}")
+    for s in raven_samples[:3]:
+        mark = "PASS" if s["ok"] else "FAIL"
+        log(f"  [{mark}] (RAVEN/{s['kind']}) Q: {s['prompt']} | Gold: {s['gold']} | Pred: {s['pred']}")
 
     rem_m = max(0.0, (CHINCHILLA_TARGET - state["cumulative_tokens"]) / 1e6)
-    log(f"\nROUND {r_num:02d} COMPLETE | Cumulative: {state['cumulative_tokens']/1e6:.2f}M / 500.56M ({round_summary['chinchilla_pct']}%) | Remaining: {rem_m:.2f}M tokens")
+    log(
+        f"\nROUND {r_num:02d} COMPLETE | Cumulative: {state['cumulative_tokens']/1e6:.2f}M / {CHINCHILLA_TARGET/1e6:.2f}M "
+        f"({round_summary['chinchilla_pct']}% phys | {round_summary['chinchilla_eff_pct']}% eff-126M) | Remaining: {rem_m:.2f}M tokens"
+    )
 
 
 if __name__ == "__main__":

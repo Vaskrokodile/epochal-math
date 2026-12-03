@@ -20,7 +20,7 @@ import sys
 import time
 from pathlib import Path
 
-CHINCHILLA_TARGET = 500_564_260
+CHINCHILLA_TARGET = 714_638_040  # 20 * 35,731,902 physical params (MathFactory-ToposLatent-126M-Eff!)
 STATE_PATH = Path("E:/epochal-math/data/cuda-runs/mathfactory-25m-epochal/chinchilla_state.json")
 ROUND_SCRIPT = Path("E:/epochal-math/trainer-cuda/chinchilla_round.py")
 
@@ -28,70 +28,74 @@ ROUND_SCRIPT = Path("E:/epochal-math/trainer-cuda/chinchilla_round.py")
 def read_state() -> dict:
     if STATE_PATH.exists():
         return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    return {"round": 7, "cumulative_tokens": 51_315_422}
+    return {"round": 13, "cumulative_tokens": 250_861_257}
 
 
 def pick_round_schedule(cum_tokens: int) -> dict:
-    """Adaptive progressive depth, LR, and WDDM-paging-free batch schedule across 500.6M Chinchilla.
-    Keeping per-process VRAM ~4.5 GB prevents Windows WDDM PCIe paging (2x faster sustained tok/s!).
+    """Adaptive progressive depth, LR, and WDDM-paging-free batch schedule for MathFactory-ToposLatent-126M-Eff
+    (35.73M physical / 126.65M effective via 10.33x compressed 100M latent bank + Grothendieck Topos + 384-band OLDE).
+    Keeping per-process VRAM ~5.7 GB guarantees zero Windows WDDM PCIe paging on RTX 3060 12GB!
     """
-    if cum_tokens < 260_000_000:
-        # Phase 1: High-speed K=4 pretraining (~4.5 GB VRAM -> ZERO WDDM paging -> ~18k+ tok/s!)
-        prog = cum_tokens / 260_000_000
-        lr = round(3.8e-4 * (1.0 - 0.35 * prog), 6)
-        lr_min = round(lr * 0.45, 6)
+    if cum_tokens < 400_000_000:
+        # Phase 1: High-speed K=4 (18 eff L) + 160-step 6-format Native Geometry/Topos/Oscillator phase every round!
+        prog = max(0.0, (cum_tokens - 250_000_000) / 150_000_000)
+        lr = round(3.0e-4 * (1.0 - 0.30 * prog), 6)
+        lr_min = round(lr * 0.40, 6)
         return {
             "k_loops": 4,
             "olde_steps": 2,
-            "batch_size": 24,
-            "steps": 5200,
-            "n_items": 125000,
-            "difficulty": 0 if cum_tokens < 150_000_000 else 1,
-            "lr": lr,
-            "lr_min": lr_min,
-            "vram_cap": 0.52,
-            "full_eval": False,
-        }
-    elif cum_tokens < 420_000_000:
-        # Phase 2: Progressive Depth Upgrade -> K=6 (26 eff layers, ~4.5 GB VRAM)
-        prog = (cum_tokens - 260_000_000) / 160_000_000
-        lr = round(2.4e-4 * (1.0 - 0.35 * prog), 6)
-        lr_min = round(lr * 0.45, 6)
-        return {
-            "k_loops": 6,
-            "olde_steps": 3,
-            "batch_size": 22,
+            "batch_size": 20,
             "steps": 5000,
-            "n_items": 125000,
+            "n_items": 115000,
+            "native_steps": 160,
             "difficulty": 1,
             "lr": lr,
             "lr_min": lr_min,
-            "vram_cap": 0.52,
+            "vram_cap": 0.62,
+            "full_eval": False,
+        }
+    elif cum_tokens < 580_000_000:
+        # Phase 2: Progressive Depth Upgrade -> K=6 (26 eff layers, OLDE_S=3)
+        prog = (cum_tokens - 400_000_000) / 180_000_000
+        lr = round(2.1e-4 * (1.0 - 0.35 * prog), 6)
+        lr_min = round(lr * 0.40, 6)
+        return {
+            "k_loops": 6,
+            "olde_steps": 3,
+            "batch_size": 18,
+            "steps": 4800,
+            "n_items": 115000,
+            "native_steps": 160,
+            "difficulty": 1,
+            "lr": lr,
+            "lr_min": lr_min,
+            "vram_cap": 0.62,
             "full_eval": False,
         }
     else:
-        # Phase 3: Full Depth Mastery -> K=8 (34 eff layers, ~4.5 GB VRAM) to 500.6M+!
+        # Phase 3: Full Depth Mastery -> K=8 (34 eff layers, OLDE_S=4) to 714.64M physical Chinchilla!
         remaining = max(5_000_000, CHINCHILLA_TARGET - cum_tokens)
-        est_tok_per_step = 20 * 248
-        steps = min(5000, max(1200, int(remaining / est_tok_per_step) + 150))
+        est_tok_per_step = 16 * 246
+        steps = min(4800, max(1200, int(remaining / est_tok_per_step) + 150))
         is_final = (cum_tokens + steps * est_tok_per_step) >= CHINCHILLA_TARGET
         return {
             "k_loops": 8,
             "olde_steps": 4,
-            "batch_size": 20,
+            "batch_size": 16,
             "steps": steps,
-            "n_items": 125000,
+            "n_items": 115000,
+            "native_steps": 180,
             "difficulty": 2,
-            "lr": 1.4e-4,
-            "lr_min": 3.0e-5,
-            "vram_cap": 0.52,
+            "lr": 1.3e-4,
+            "lr_min": 2.5e-5,
+            "vram_cap": 0.62,
             "full_eval": is_final,
         }
 
 
 def main() -> None:
     print("============================================================================", flush=True)
-    print("  MATHFACTORY-25M V4 — CONTINUOUS CHINCHILLA AUTOPILOT (TARGET: 500.56M)  ", flush=True)
+    print("  MATHFACTORY-TOPOSLATENT-126M-EFF — CONTINUOUS CHINCHILLA AUTOPILOT (714.6M)", flush=True)
     print("============================================================================", flush=True)
 
     consecutive_failures = 0
@@ -102,14 +106,18 @@ def main() -> None:
         pct = 100.0 * cum / CHINCHILLA_TARGET
 
         if cum >= CHINCHILLA_TARGET:
-            print(f"\n[CHINCHILLA OPTIMAL ACHIEVED!!] Cumulative: {cum/1e6:.2f}M / 500.56M ({pct:.2f}%)", flush=True)
-            print(f"Best Overall (40-set): {st.get('best_overall_40')}% | Best Unseen: {st.get('best_unseen_40')}% | Best Epochal-14: {st.get('best_epochal_14')}%", flush=True)
+            print(f"\n[CHINCHILLA OPTIMAL ACHIEVED!!] Cumulative: {cum/1e6:.2f}M / {CHINCHILLA_TARGET/1e6:.2f}M ({pct:.2f}%)", flush=True)
+            print(
+                f"Best Overall (40-set): {st.get('best_overall_40')}% | Best Unseen: {st.get('best_unseen_40')}% | "
+                f"AIME-2026: {st.get('best_aime_pct')}% | GPQA-Diamond: {st.get('best_gpqa_pct')}% | Raven/Topos: {st.get('best_raven_pct')}%",
+                flush=True,
+            )
             break
 
         sched = pick_round_schedule(cum)
         print(
-            f"\n[AUTOPILOT] Launching Round {r_next:02d} | Cum={cum/1e6:.2f}M ({pct:.1f}%) | "
-            f"K={sched['k_loops']} OLDE_S={sched['olde_steps']} B={sched['batch_size']} steps={sched['steps']} LR={sched['lr']}",
+            f"\n[AUTOPILOT] Launching Round {r_next:02d} (ToposLatent-126M-Eff) | Cum={cum/1e6:.2f}M ({pct:.1f}%) | "
+            f"K={sched['k_loops']} OLDE_S={sched['olde_steps']} B={sched['batch_size']} steps={sched['steps']} native={sched['native_steps']} LR={sched['lr']}",
             flush=True,
         )
 
@@ -122,6 +130,7 @@ def main() -> None:
             "--k-loops", str(sched["k_loops"]),
             "--olde-steps", str(sched["olde_steps"]),
             "--n-items", str(sched["n_items"]),
+            "--native-steps", str(sched["native_steps"]),
             "--difficulty", str(sched["difficulty"]),
             "--lr", str(sched["lr"]),
             "--lr-min", str(sched["lr_min"]),

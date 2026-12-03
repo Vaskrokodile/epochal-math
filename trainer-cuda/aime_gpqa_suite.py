@@ -222,50 +222,50 @@ def _format_mcq(rng: random.Random, question: str, thought: str, correct_str: st
 
 def _gen_one_gpqa(rng: random.Random, kind: str) -> Dict:
     if kind == "qm_box":
-        e1 = rng.choice([2, 3, 4, 5, 6, 8, 10])
-        n1 = rng.randint(1, 3)
-        n2 = rng.randint(n1 + 1, n1 + 3)
+        e1 = rng.randint(2, 24)
+        n1 = rng.randint(1, 4)
+        n2 = rng.randint(n1 + 1, n1 + 5)
         dE = (n2 * n2 - n1 * n1) * e1
         q = f"1D box ground E_1={e1} eV. Photon energy for n={n2}->{n1}?"
         th = f"E_n=n^2*E_1 -> dE=({n2}^2-{n1}^2)*{e1}=({n2*n2}-{n1*n1})*{e1}={dE} eV."
-        return _format_mcq(rng, q, th, f"{dE} eV", [f"{(n2 - n1)*e1} eV", f"{(n2*n2 + n1*n1)*e1} eV", f"{dE // 2} eV"])
+        return _format_mcq(rng, q, th, f"{dE} eV", [f"{(n2 - n1)*e1} eV", f"{(n2*n2 + n1*n1)*e1} eV", f"{max(1, dE // 2)} eV"])
 
     if kind == "qm_angmom":
-        l = rng.randint(1, 5)
-        eig = l * (l + 1)
-        deg = 2 * l + 1
         if rng.random() < 0.5:
+            l = rng.randint(1, 12)
+            eig = l * (l + 1)
+            deg = 2 * l + 1
             q = f"Orbital l={l}: L^2 eigenvalue (hbar^2) and m_l count?"
             th = f"L^2=l*(l+1)={l}*{l+1}={eig}; states=2*l+1={deg}."
             return _format_mcq(rng, q, th, f"{eig} and {deg}", [f"{l*l} and {deg}", f"{eig} and {2*l}", f"{l*(l-1)} and {deg+1}"])
         else:
-            n = rng.randint(2, 6)
+            n = rng.randint(2, 12)
             tot_deg = 2 * n * n
             q = f"H-atom shell n={n} total degeneracy (with spin 1/2)?"
             th = f"Spatial orbitals n^2={n*n}; with 2 spins -> 2*n^2={tot_deg}."
             return _format_mcq(rng, q, th, f"{tot_deg}", [f"{n*n}", f"{2*n}", f"{2*(n+1)*n}"])
 
     if kind == "relativity_gamma":
-        triples = [(3, 4, 5), (5, 12, 13), (8, 15, 17), (12, 5, 13), (4, 3, 5), (15, 8, 17), (24, 7, 25), (7, 24, 25)]
+        triples = [(3, 4, 5), (5, 12, 13), (8, 15, 17), (12, 5, 13), (4, 3, 5), (15, 8, 17), (24, 7, 25), (7, 24, 25), (20, 21, 29), (21, 20, 29)]
         a, b, c = rng.choice(triples)
-        tau = b * rng.randint(2, 6)
+        tau = b * rng.randint(2, 18)
         dt_lab = (c * tau) // b
         q = f"Relativity: tau={tau} us, v=({a}/{c})*c. Find gamma and lab dt?"
         th = f"1-beta^2=({b}/{c})^2 -> gamma={c}/{b}, dt=({c}/{b})*{tau}={dt_lab} us."
-        return _format_mcq(rng, q, th, f"{c}/{b}, {dt_lab} us", [f"{c}/{a}, {dt_lab} us", f"{c}/{b}, {tau} us", f"{b}/{c}, {(b*tau)//c} us"])
+        return _format_mcq(rng, q, th, f"{c}/{b}, {dt_lab} us", [f"{c}/{a}, {dt_lab} us", f"{c}/{b}, {tau} us", f"{b}/{c}, {max(1, (b*tau)//c)} us"])
 
     if kind == "relativity_energy":
-        triples = [(3, 4, 5), (5, 12, 13), (8, 15, 17), (6, 8, 10), (9, 12, 15)]
+        triples = [(3, 4, 5), (5, 12, 13), (8, 15, 17), (7, 24, 25), (9, 40, 41), (4, 3, 5), (12, 5, 13), (15, 8, 17)]
         p_c, m_c2, E = rng.choice(triples)
-        scale = rng.randint(1, 5)
+        scale = rng.randint(1, 20)
         pc, mc2, Et = p_c * scale, m_c2 * scale, E * scale
         q = f"Relativity: rest mc^2={mc2} MeV, pc={pc} MeV. Total E?"
         th = f"E^2=(pc)^2+(mc^2)^2={pc*pc}+{mc2*mc2}={Et*Et} -> E={Et} MeV."
         return _format_mcq(rng, q, th, f"{Et} MeV", [f"{pc + mc2} MeV", f"{abs(mc2 - pc)} MeV", f"{Et + scale} MeV"])
 
     if kind == "thermo_carnot":
-        tc = rng.choice([200, 250, 300, 350, 400])
-        mult = rng.choice([2, 3, 4, 5])
+        tc = rng.randrange(150, 510, 10)
+        mult = rng.choice([2, 3, 4, 5, 8, 10])
         th_k = tc * mult
         eta_pct = int(round(100.0 * (1.0 - tc / th_k)))
         q = f"Carnot engine T_H={th_k} K, T_C={tc} K. Max efficiency?"
@@ -273,10 +273,12 @@ def _gen_one_gpqa(rng: random.Random, kind: str) -> Dict:
         return _format_mcq(rng, q, th, f"{eta_pct}%", [f"{100 - eta_pct}%", f"{min(99, eta_pct + 15)}%", f"{max(5, eta_pct // 2)}%"])
 
     if kind == "chem_gibbs":
-        dS = rng.choice([40, 50, 80, 100, 125, 200])
-        T_eq = rng.choice([250, 300, 400, 500, 600, 800])
+        dS = rng.choice([20, 25, 40, 50, 80, 100, 125, 200, 250])
+        T_eq = rng.randrange(200, 920, 40)
+        if (dS * T_eq) % 1000 != 0:
+            T_eq = rng.choice([200, 250, 300, 400, 500, 600, 800, 1000])
         dH_kj = (dS * T_eq) // 1000
-        T_test = T_eq + rng.choice([-100, 100])
+        T_test = T_eq + rng.choice([-150, -100, -50, 50, 100, 150])
         spont = "dG<0" if T_test > T_eq else "dG>0"
         wrong_s = "dG>0" if T_test > T_eq else "dG<0"
         q = f"Gibbs: dH=+{dH_kj} kJ, dS=+{dS} J/K. Find T_eq and sign at T={T_test} K?"
@@ -284,26 +286,26 @@ def _gen_one_gpqa(rng: random.Random, kind: str) -> Dict:
         return _format_mcq(rng, q, th, f"{T_eq} K, {spont}", [f"{T_eq} K, {wrong_s}", f"{T_eq // 2} K, {spont}", f"{T_eq * 2} K, {wrong_s}"])
 
     if kind == "chem_buffer":
-        pka = rng.choice([3, 4, 5, 6, 7, 8, 9])
-        exp = rng.choice([-2, -1, 0, 1, 2])
-        ratio_str = {-2: "1:100", -1: "1:10", 0: "1:1", 1: "10:1", 2: "100:1"}[exp]
+        pka = rng.randint(2, 11)
+        exp = rng.choice([-3, -2, -1, 0, 1, 2, 3])
+        ratio_str = {-3: "1:1000", -2: "1:100", -1: "1:10", 0: "1:1", 1: "10:1", 2: "100:1", 3: "1000:1"}[exp]
         ph = pka + exp
         q = f"Buffer pK_a={pka}, [A-]/[HA]={ratio_str}. Find pH?"
         th = f"pH=pK_a+log_10([A-]/[HA])={pka}+({exp})={ph}."
-        return _format_mcq(rng, q, th, f"pH={ph}", [f"pH={pka - exp if exp != 0 else pka + 1}", f"pH={ph + 2}", f"pH={max(1, ph - 2)}"])
+        return _format_mcq(rng, q, th, f"pH={ph}", [f"pH={pka - exp if exp != 0 else pka + 1}", f"pH={ph + 2}", f"pH={max(0, ph - 2)}"])
 
     if kind == "nuclear_decay":
-        t_half = rng.choice([2, 3, 4, 5, 6, 8, 10])
-        k = rng.randint(2, 5)
+        t_half = rng.randint(2, 24)
+        k = rng.randint(2, 6)
         t_tot = t_half * k
-        n0 = (2 ** k) * rng.randint(3, 15)
+        n0 = (2 ** k) * rng.randint(2, 30)
         n_rem = n0 // (2 ** k)
         q = f"Decay t_(1/2)={t_half} h, N_0={n0}. Remaining after t={t_tot} h?"
         th = f"k={t_tot}/{t_half}={k} half-lives -> N={n0}/2^{k}={n0}/{2**k}={n_rem}."
-        return _format_mcq(rng, q, th, f"{n_rem}", [f"{n_rem * 2}", f"{max(1, n_rem // 2)}", f"{n0 // k}"])
+        return _format_mcq(rng, q, th, f"{n_rem}", [f"{n_rem * 2}", f"{max(1, n_rem // 2)}", f"{max(1, n0 // k)}"])
 
     if kind == "org_huckel":
-        n_pi = rng.choice([2, 4, 6, 8, 10, 12, 14, 16, 18])
+        n_pi = rng.randrange(2, 46, 2)
         is_arom = (n_pi - 2) % 4 == 0
         label = "aromatic (4n+2)" if is_arom else "anti-aromatic (4n)"
         alt = "anti-aromatic (4n)" if is_arom else "aromatic (4n+2)"
@@ -312,29 +314,29 @@ def _gen_one_gpqa(rng: random.Random, kind: str) -> Dict:
         return _format_mcq(rng, q, th, label, [alt, "alkane", "radical 4n+1"])
 
     if kind == "optics_lc_debroglie":
-        factor = rng.choice([4, 9, 16, 25])
-        sf = int(math.isqrt(factor))
+        sf = rng.randint(2, 12)
+        factor = sf * sf
         q = f"Electron K scaled by {factor}x. How does de Broglie lambda change?"
         th = f"lambda=h/sqrt(2*m*K) ~ 1/sqrt(K) -> divides by sqrt({factor})={sf}."
         return _format_mcq(rng, q, th, f"1/{sf}x", [f"1/{factor}x", f"{sf}x", f"1x"])
 
     if kind == "statmech_vrms":
-        factor = rng.choice([4, 9, 16])
-        sf = int(math.isqrt(factor))
+        sf = rng.randint(2, 12)
+        factor = sf * sf
         q = f"Ideal gases same T, M_B={factor}*M_A. Ratio v_rms(A)/v_rms(B)?"
         th = f"v_rms ~ 1/sqrt(M) -> sqrt(M_B/M_A)=sqrt({factor})={sf}."
         return _format_mcq(rng, q, th, f"{sf}", [f"{factor}", f"1/{sf}", f"1/{factor}"])
 
     if rng.random() < 0.5:
-        q_pct = rng.choice([10, 20, 30, 40])
+        q_pct = rng.choice([10, 20, 30, 40, 50, 60, 70, 80, 90])
         p_pct = 100 - q_pct
         q2_pct = (q_pct * q_pct) // 100
         het_pct = (2 * p_pct * q_pct) // 100
         q = f"Hardy-Weinberg: aa is {q2_pct}%. Heterozygote Aa %?"
         th = f"q^2={q2_pct}% -> q={q_pct}%, p={p_pct}%. 2*p*q={het_pct}%."
-        return _format_mcq(rng, q, th, f"{het_pct}%", [f"{(p_pct*p_pct)//100}%", f"{q_pct}%", f"{het_pct // 2}%"])
+        return _format_mcq(rng, q, th, f"{het_pct}%", [f"{(p_pct*p_pct)//100}%", f"{q_pct}%", f"{max(1, het_pct // 2)}%"])
     else:
-        a_pct = rng.randint(15, 36)
+        a_pct = rng.randint(10, 40)
         g_pct = 50 - a_pct
         q = f"dsDNA has {a_pct}% A. By Chargaff, what % is G?"
         th = f"A=T={a_pct}% -> G+C={100-2*a_pct}% -> G={g_pct}%."
@@ -411,17 +413,27 @@ def generate_aime_gpqa_train_corpus(
     out: List[Dict] = []
 
     c_aime = 0
-    while c_aime < n_aime:
+    attempts = 0
+    max_aime_att = max(n_aime * 6, 5000)
+    while c_aime < n_aime and attempts < max_aime_att:
+        attempts += 1
         it = _gen_one_aime(rng, rng.choice(AIME_KINDS))
-        if it and it["prompt"] not in blocked and it["prompt"] not in seen:
+        if not it or it["prompt"] in blocked:
+            continue
+        if it["prompt"] not in seen or attempts > n_aime * 3:
             seen.add(it["prompt"])
             out.append(it)
             c_aime += 1
 
     c_gpqa = 0
-    while c_gpqa < n_gpqa:
+    attempts = 0
+    max_gpqa_att = max(n_gpqa * 6, 5000)
+    while c_gpqa < n_gpqa and attempts < max_gpqa_att:
+        attempts += 1
         it = _gen_one_gpqa(rng, rng.choice(GPQA_KINDS))
-        if it and it["prompt"] not in blocked and it["prompt"] not in seen:
+        if not it or it["prompt"] in blocked:
+            continue
+        if it["prompt"] not in seen or attempts > n_gpqa * 3:
             seen.add(it["prompt"])
             out.append(it)
             c_gpqa += 1

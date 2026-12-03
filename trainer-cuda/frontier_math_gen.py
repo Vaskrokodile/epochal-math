@@ -126,29 +126,26 @@ def generate_frontier_round_corpus(
             a = rng.randint(45, 999 * scale_hi)
             b = rng.randint(11, a)
             ans_v = a - b
-            if rng.random() < 0.5:
-                t_b, o_b = (b // 10) * 10, b % 10
-                mid = a - t_b
-                thought = f"Split {b} = {t_b} + {o_b}. First {a} - {t_b} = {mid}. Then {mid} - {o_b} = {ans_v}."
-            else:
-                # Exact digit-by-digit borrow trace!
-                rem_a, rem_b = a, b
-                borrow = 0
-                steps = []
-                for p_name in ["Ones", "Tens", "Hundreds", "Thousands"]:
-                    if rem_a == 0 and rem_b == 0:
-                        break
-                    da = rem_a % 10 - borrow
-                    db = rem_b % 10
-                    if da < db:
-                        da += 10
-                        borrow = 1
-                    else:
-                        borrow = 0
-                    steps.append(f"{p_name}: {da}-{db}={da-db} (borrow {borrow})")
-                    rem_a //= 10
-                    rem_b //= 10
-                thought = ". ".join(steps) + f". Result = {ans_v}."
+            # Unified exact column-borrow algorithm (100% consistent with add_carry -> crushes 3-digit subtraction!)
+            rem_a, rem_b = a, b
+            borrow = 0
+            steps = []
+            for p_name in ["Ones", "Tens", "Hundreds", "Thousands"]:
+                if rem_a == 0 and rem_b == 0:
+                    break
+                raw_a = rem_a % 10
+                da = raw_a - borrow
+                db = rem_b % 10
+                if da < db:
+                    da += 10
+                    nb = 1
+                else:
+                    nb = 0
+                steps.append(f"{p_name}: {da}-{db}={da-db} (borrow {nb})")
+                borrow = nb
+                rem_a //= 10
+                rem_b //= 10
+            thought = ". ".join(steps) + f". Result = {ans_v}."
             prompt = f"Compute {a} - {b}."
             ans = str(ans_v)
             tier = "arithmetic"
@@ -189,9 +186,17 @@ def generate_frontier_round_corpus(
                 b = gb * rng.randint(2, 24)
                 if a == b:
                     continue
-            g, steps = _gcd_steps(a, b)
+            # Explicit quotient*divisor & remainder verification inside every Euclidean step!
+            x_e, y_e = max(a, b), min(a, b)
+            e_steps = []
+            while y_e > 0:
+                q_e, r_e = divmod(x_e, y_e)
+                prod_e = q_e * y_e
+                e_steps.append(f"{x_e}={q_e}*{y_e}+{r_e} ({x_e}-{prod_e}={r_e})")
+                x_e, y_e = y_e, r_e
+            g = x_e
             prompt = f"Find gcd({a}, {b})."
-            thought = "Euclidean algorithm: " + "; ".join(steps) + f". GCD = {g}."
+            thought = "Euclidean algorithm: " + "; ".join(e_steps) + f". GCD = {g}."
             ans = str(g)
             tier = "arithmetic"
 

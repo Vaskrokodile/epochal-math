@@ -223,8 +223,8 @@ def main() -> None:
         tiers_prev = best_ev.get("tiers") or {}
         for t_name in ("arithmetic", "number_theory", "algebra", "calculus"):
             acc = float((tiers_prev.get(t_name) or {}).get("acc", 50.0))
-            # Boost lagging tiers up to 2.2x, gently ease mastered tiers (>85%) to 0.70x!
-            boost = max(0.70, min(2.2, 1.0 + (75.0 - acc) / 45.0))
+            # Boost lagging tiers strongly up to 2.6x, gently ease mastered tiers (>90%) to 0.65x!
+            boost = max(0.65, min(2.6, 1.0 + (80.0 - acc) / 35.0))
             tier_boosts[t_name] = round(boost, 2)
         log(f"Adaptive Bandit tier boosts (from R{last_r['round']:02d} best={best_ev.get('overall_acc')}%): {tier_boosts}")
 

@@ -242,9 +242,14 @@ def _gen_one_gpqa(rng: random.Random, kind: str) -> Dict:
         e1 = rng.randint(2, 24)
         n1 = rng.randint(1, 4)
         n2 = rng.randint(n1 + 1, n1 + 5)
-        dE = (n2 * n2 - n1 * n1) * e1
+        dn2 = n2 * n2 - n1 * n1
+        dE = dn2 * e1
         q = f"1D box ground E_1={e1} eV. Photon energy for n={n2}->{n1}?"
-        th = f"E_n=n^2*E_1 -> dE=({n2}^2-{n1}^2)*{e1}=({n2*n2}-{n1*n1})*{e1}={dE} eV."
+        tens, ones = (dn2 // 10) * 10, dn2 % 10
+        if tens > 0 and ones > 0:
+            th = f"E_n=n^2*E_1: {n2}^2-{n1}^2={n2*n2}-{n1*n1}={dn2}. {dn2}*{e1}={tens}*{e1}+{ones}*{e1}={tens*e1}+{ones*e1}={dE} eV."
+        else:
+            th = f"E_n=n^2*E_1: {n2}^2-{n1}^2={n2*n2}-{n1*n1}={dn2}. {dn2}*{e1}={dE} eV."
         return _format_mcq(rng, q, th, f"{dE} eV", [f"{(n2 - n1)*e1} eV", f"{(n2*n2 + n1*n1)*e1} eV", f"{max(1, dE // 2)} eV"])
 
     if kind == "qm_angmom":
@@ -253,22 +258,24 @@ def _gen_one_gpqa(rng: random.Random, kind: str) -> Dict:
             eig = l * (l + 1)
             deg = 2 * l + 1
             q = f"Orbital l={l}: L^2 eigenvalue (hbar^2) and m_l count?"
-            th = f"L^2=l*(l+1)={l}*{l+1}={eig}; states=2*l+1={deg}."
+            th = f"L^2=l*(l+1)={l}*{l+1}={eig}; m_l states=2*{l}+1={deg}."
             return _format_mcq(rng, q, th, f"{eig} and {deg}", [f"{l*l} and {deg}", f"{eig} and {2*l}", f"{l*(l-1)} and {deg+1}"])
         else:
             n = rng.randint(2, 12)
-            tot_deg = 2 * n * n
+            n2 = n * n
+            tot_deg = 2 * n2
             q = f"H-atom shell n={n} total degeneracy (with spin 1/2)?"
-            th = f"Spatial orbitals n^2={n*n}; with 2 spins -> 2*n^2={tot_deg}."
-            return _format_mcq(rng, q, th, f"{tot_deg}", [f"{n*n}", f"{2*n}", f"{2*(n+1)*n}"])
+            th = f"Spatial orbitals n^2={n}*{n}={n2}; with 2 spin states -> 2*{n2}={tot_deg}."
+            return _format_mcq(rng, q, th, f"{tot_deg}", [f"{n2}", f"{2*n}", f"{2*(n+1)*n}"])
 
     if kind == "relativity_gamma":
         triples = [(3, 4, 5), (5, 12, 13), (8, 15, 17), (12, 5, 13), (4, 3, 5), (15, 8, 17), (24, 7, 25), (7, 24, 25), (20, 21, 29), (21, 20, 29)]
         a, b, c = rng.choice(triples)
-        tau = b * rng.randint(2, 18)
-        dt_lab = (c * tau) // b
+        k_mult = rng.randint(2, 18)
+        tau = b * k_mult
+        dt_lab = c * k_mult
         q = f"Relativity: tau={tau} us, v=({a}/{c})*c. Find gamma and lab dt?"
-        th = f"1-beta^2=({b}/{c})^2 -> gamma={c}/{b}, dt=({c}/{b})*{tau}={dt_lab} us."
+        th = f"1-beta^2=({b}/{c})^2 -> gamma={c}/{b}. {tau}/{b}={k_mult}, dt={c}*{k_mult}={dt_lab} us."
         return _format_mcq(rng, q, th, f"{c}/{b}, {dt_lab} us", [f"{c}/{a}, {dt_lab} us", f"{c}/{b}, {tau} us", f"{b}/{c}, {max(1, (b*tau)//c)} us"])
 
     if kind == "relativity_energy":
@@ -277,7 +284,7 @@ def _gen_one_gpqa(rng: random.Random, kind: str) -> Dict:
         scale = rng.randint(1, 20)
         pc, mc2, Et = p_c * scale, m_c2 * scale, E * scale
         q = f"Relativity: rest mc^2={mc2} MeV, pc={pc} MeV. Total E?"
-        th = f"E^2=(pc)^2+(mc^2)^2={pc*pc}+{mc2*mc2}={Et*Et} -> E={Et} MeV."
+        th = f"Scale {scale} of ({p_c},{m_c2},{E}) triple: E={E}*{scale}={Et} MeV (since {pc}^2+{mc2}^2={Et}^2)."
         return _format_mcq(rng, q, th, f"{Et} MeV", [f"{pc + mc2} MeV", f"{abs(mc2 - pc)} MeV", f"{Et + scale} MeV"])
 
     if kind == "thermo_carnot":

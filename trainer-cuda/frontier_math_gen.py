@@ -216,13 +216,17 @@ def generate_frontier_round_corpus(
             trace = []
             while exp > 0:
                 if exp % 2 == 1:
+                    prev = res
                     res = (res * base) % p
-                    trace.append(f"mul->{res}")
-                base = (base * base) % p
+                    trace.append(f"{prev}*{base} mod {p}={res}")
+                base_sq = (base * base) % p
                 exp //= 2
+                if exp > 0:
+                    trace.append(f"sq:{base}^2 mod {p}={base_sq}")
+                base = base_sq
             ans_v = pow(a, e, p)
             prompt = f"Compute {a}^{e} mod {p}."
-            thought = f"Square-and-multiply {a}^{e} mod {p}: {', '.join(trace)}. Result = {ans_v}."
+            thought = f"Square-and-multiply {a}^{e} mod {p}: {'; '.join(trace)}. Result = {ans_v}."
             ans = str(ans_v)
             tier = "number_theory"
 
@@ -232,9 +236,9 @@ def generate_frontier_round_corpus(
             b = rng.randint(1, p - 1)
             inv_a = pow(a, p - 2, p)
             prod = b * inv_a
-            x = prod % p
+            q_div, x = divmod(prod, p)
             prompt = f"Solve {a}*x = {b} (mod {p})."
-            thought = f"By Fermat little theorem, {a}^(-1) = {a}^{p-2} mod {p} = {inv_a}. Multiply {b}*{inv_a} = {prod}, and {prod} mod {p} = {x}."
+            thought = f"Fermat inverse: {a}^(-1) = {a}^{p-2} mod {p} = {inv_a}. Multiply {b}*{inv_a} = {prod} = {q_div}*{p} + {x}, so x = {x}."
             ans = f"x = {x}"
             tier = "number_theory"
 

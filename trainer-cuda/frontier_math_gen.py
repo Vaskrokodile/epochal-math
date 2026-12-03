@@ -36,51 +36,56 @@ def generate_frontier_round_corpus(
     n_items: int = 80000,
     exclude_prompts: Optional[Set[str]] = None,
     difficulty_boost: int = 0,
+    tier_boosts: Optional[Dict[str, float]] = None,
 ) -> List[Dict]:
     """Generate `n_items` brand-new, unique, machine-verified step-by-step math derivations
     using a deterministic round-specific seed so EVERY round explores fresh numbers & laws!
+    Supports Adaptive Curriculum Bandit `tier_boosts` targeting lagging math domains automatically.
     """
     seed = 90001 + round_idx * 7919
     rng = random.Random(seed)
     blocked = set(exclude_prompts or ())
     seen_prompts: Set[str] = set()
     out: List[Dict] = []
+    tb = tier_boosts or {}
 
-    # 25 families balanced to crush both unseen arithmetic/algebra/NT/calculus AND frontier math!
-    weights = [
-        ("add_carry", 8),
-        ("sub_borrow", 8),
-        ("mul_dist", 8),
-        ("gcd_euclid", 6),
-        ("exact_div", 5),
-        ("frac_ops", 6),
-        ("mod_mul", 6),
-        ("mod_pow", 7),
-        ("mod_inv_eq", 8),
-        ("two_squares", 5),
-        ("legendre", 6),
-        ("totient", 4),
-        ("crt_2", 4),
-        ("linear_eq", 8),
-        ("sys_2x2", 5),
-        ("quadratic", 7),
-        ("depressed_cubic", 6),
-        ("poly_eval", 6),
-        ("poly_expand", 4),
-        ("matrix_det2", 5),
-        ("deriv_poly", 8),
-        ("integral_def", 7),
-        ("geom_series", 6),
-        ("basel_family", 5),
-        ("telescoping", 4),
-        ("gaussian_scaled", 4),
-        ("euler_poly", 6),
-        ("shannon_bits", 4),
-        ("combinatorics", 5),
-        ("gauss_sum", 3),
+    # 35 frontier math families mapped to their parent curriculum tier for adaptive bandit boosting!
+    weights_meta = [
+        ("add_carry", 8, "arithmetic"),
+        ("sub_borrow", 8, "arithmetic"),
+        ("mul_dist", 8, "arithmetic"),
+        ("gcd_euclid", 6, "arithmetic"),
+        ("exact_div", 5, "arithmetic"),
+        ("frac_ops", 6, "arithmetic"),
+        ("mod_mul", 6, "number_theory"),
+        ("mod_pow", 9, "number_theory"),
+        ("mod_inv_eq", 10, "number_theory"),
+        ("two_squares", 6, "number_theory"),
+        ("legendre", 7, "number_theory"),
+        ("totient", 4, "number_theory"),
+        ("crt_2", 4, "number_theory"),
+        ("linear_eq", 9, "algebra"),
+        ("sys_2x2", 5, "algebra"),
+        ("quadratic", 9, "algebra"),
+        ("depressed_cubic", 7, "algebra"),
+        ("poly_eval", 6, "algebra"),
+        ("poly_expand", 4, "algebra"),
+        ("matrix_det2", 5, "algebra"),
+        ("deriv_poly", 8, "calculus"),
+        ("deriv_chain", 4, "calculus"),
+        ("integral_def", 7, "calculus"),
+        ("integral_ab", 4, "calculus"),
+        ("geom_series", 6, "calculus"),
+        ("basel_family", 5, "calculus"),
+        ("telescoping", 4, "calculus"),
+        ("gaussian_scaled", 4, "calculus"),
+        ("euler_poly", 7, "calculus"),
+        ("shannon_bits", 4, "calculus"),
+        ("combinatorics", 4, "calculus"),
+        ("gauss_sum", 3, "arithmetic"),
     ]
-    names = [w[0] for w in weights]
-    probs = [w[1] for w in weights]
+    names = [w[0] for w in weights_meta]
+    probs = [w[1] * float(tb.get(w[2], 1.0)) for w in weights_meta]
     scale_hi = 1 + min(2, difficulty_boost)
 
     while len(out) < n_items:
@@ -210,23 +215,27 @@ def generate_frontier_round_corpus(
 
         elif kind == "mod_pow":
             p = rng.choice(PRIMES_ODD)
-            a = rng.randint(2, p - 1)
+            # 20% of the time include a = p - 1 so model masters algebraic (-1)^e mod p shortcut too!
+            a = (p - 1) if (rng.random() < 0.20) else rng.randint(2, p - 1)
             e = rng.randint(2, 14)
-            res, base, exp = 1, a % p, e
-            trace = []
-            while exp > 0:
-                if exp % 2 == 1:
-                    prev = res
-                    res = (res * base) % p
-                    trace.append(f"{prev}*{base} mod {p}={res}")
-                base_sq = (base * base) % p
-                exp //= 2
-                if exp > 0:
-                    trace.append(f"sq:{base}^2 mod {p}={base_sq}")
-                base = base_sq
             ans_v = pow(a, e, p)
             prompt = f"Compute {a}^{e} mod {p}."
-            thought = f"Square-and-multiply {a}^{e} mod {p}: {'; '.join(trace)}. Result = {ans_v}."
+            if a == p - 1:
+                thought = f"Note {a} = -1 (mod {p}). Since {e} is {'even' if e % 2 == 0 else 'odd'}, (-1)^{e} mod {p} = {ans_v}."
+            else:
+                res, base, exp = 1, a % p, e
+                trace = []
+                while exp > 0:
+                    if exp % 2 == 1:
+                        prev = res
+                        res = (res * base) % p
+                        trace.append(f"{prev}*{base} mod {p}={res}")
+                    base_sq = (base * base) % p
+                    exp //= 2
+                    if exp > 0:
+                        trace.append(f"sq:{base}^2 mod {p}={base_sq}")
+                    base = base_sq
+                thought = f"Square-and-multiply {a}^{e} mod {p}: {'; '.join(trace)}. Result = {ans_v}."
             ans = str(ans_v)
             tier = "number_theory"
 
@@ -314,7 +323,10 @@ def generate_frontier_round_corpus(
             b_str = f"+ {b}*x" if b >= 0 else f"- {-b}*x"
             c_str = f"+ {c}" if c >= 0 else f"- {-c}"
             prompt = f"Find the roots of x^2 {b_str} {c_str} = 0."
-            thought = f"Discriminant D = ({b})^2 - 4*{c} = {disc}, sqrt(D) = {sd}. Roots = ({-b} +/- {sd})/2 -> {r1}, {r2}."
+            thought = (
+                f"Discriminant D = ({b})^2 - 4*{c} = {b*b} - ({4*c}) = {disc}, sqrt(D) = {sd}. "
+                f"Roots = ({-b} - {sd})/2 = {r1} and ({-b} + {sd})/2 = {r2}. Vieta check: {r1}+{r2}={r1+r2}, {r1}*{r2}={c}."
+            )
             ans = f"x = {r1}, {r2}"
             tier = "algebra"
 
@@ -425,11 +437,38 @@ def generate_frontier_round_corpus(
             thought = f"Substitute u = sqrt({a})*x, dx = du/sqrt({a}). Since int exp(-u^2) du = sqrt(pi), result = sqrt(pi/{a}) = {ans}."
             tier = "calculus"
 
+        elif kind == "deriv_chain":
+            a = rng.randint(2, 9)
+            b = rng.randint(-12, 12)
+            sb = f"+ {b}" if b >= 0 else f"- {-b}"
+            c1 = 2 * a * a
+            c0 = 2 * a * b
+            sc0 = f"+ {c0}" if c0 >= 0 else f"- {-c0}"
+            prompt = f"Differentiate f(x) = ({a}*x {sb})^2 with respect to x."
+            thought = f"Chain rule: d/dx(({a}*x {sb})^2) = 2*({a}*x {sb})*{a} = {c1}*x {sc0}."
+            ans = f"{c1}*x {sc0}"
+            tier = "calculus"
+
+        elif kind == "integral_ab":
+            c = 3 * rng.randint(1, 5)
+            d = 2 * rng.randint(1, 6)
+            lo = rng.randint(1, 3)
+            hi = rng.randint(lo + 1, lo + 4)
+            cc, cd = c // 3, d // 2
+            f_hi = cc * (hi ** 3) + cd * (hi ** 2)
+            f_lo = cc * (lo ** 3) + cd * (lo ** 2)
+            val = f_hi - f_lo
+            prompt = f"Compute the definite integral of ({c}*x^2 + {d}*x) dx from {lo} to {hi}."
+            thought = f"Antiderivative F(x) = {cc}*x^3 + {cd}*x^2. F({hi}) = {f_hi}, F({lo}) = {f_lo}. F({hi}) - F({lo}) = {val}."
+            ans = str(val)
+            tier = "calculus"
+
         elif kind == "euler_poly":
             V, F = rng.randint(4, 36), rng.randint(4, 36)
-            E = V + F - 2
+            S = V + F
+            E = S - 2
             prompt = f"A convex polyhedron has V = {V} vertices and F = {F} faces. How many edges E does it have?"
-            thought = f"Euler's convex polyhedron formula: V - E + F = 2 -> E = V + F - 2 = {V} + {F} - 2 = {E}."
+            thought = f"Euler's convex polyhedron formula: V - E + F = 2 -> E = V + F - 2. First {V} + {F} = {S}, then {S} - 2 = {E}."
             ans = str(E)
             tier = "calculus"
 

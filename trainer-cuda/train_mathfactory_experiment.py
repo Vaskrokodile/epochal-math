@@ -333,7 +333,7 @@ def evaluate_math_suite(
     prompts = [it["prompt"] for _, it in all_eval_items]
     outputs = generate_answers_batch(
         model, tokenizer, prompts, device,
-        max_new=230, temperature=0.0, k_loops=k_loops, use_bf16=use_bf16, batch_size=24,
+        max_new=230, temperature=0.0, k_loops=k_loops, use_bf16=use_bf16, batch_size=36,
     )
 
     by_tier: Dict[str, List[Tuple[Dict, str, float, bool]]] = {}

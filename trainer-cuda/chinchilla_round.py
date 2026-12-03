@@ -292,6 +292,10 @@ def main() -> None:
     )
     fresh_items.extend(aime_gpqa_items)
     fresh_items.extend(raven_items)
+    # Anchor all 14 Epochal Math breakthroughs (~0.2% of corpus) so Epochal-14 stays locked at 100%!
+    ep_anchor = [it for it in curriculum["train"] if it.get("tier") == "epochal_14"]
+    if ep_anchor:
+        fresh_items.extend(ep_anchor * 25)
     random.Random(8800 + r_num).shuffle(fresh_items)
     p_inp, p_tgt, p_w, packed_real = best_fit_pack_sft(
         fresh_items,

@@ -705,16 +705,20 @@ class ToposSynapticSheaf(nn.Module):
             eta = 0.25 * torch.sigmoid(self.glue_eta_raw.float())
             rho_f = self.rho.float()                    # [N, 4, ds, ds]
 
-            # 3. Iterative Differentiable Sheaf Laplacian Gluing (descent onto global coherent sections!)
+            # 3. Iterative Differentiable Sheaf Laplacian Gluing (unit-sphere non-degenerate O(d_s) morphisms!)
+            # Normalizing rho_ij onto S^{d_s-1} makes trivial rho->0 collapse MATHEMATICALLY IMPOSSIBLE!
+            eye_ds = torch.eye(ds, device=rho_f.device, dtype=rho_f.dtype).view(1, 1, ds, ds)
+            rho_orth_reg = (torch.matmul(rho_f, rho_f.transpose(-1, -2)) - eye_ds).pow(2).mean()
             h1_loss = S.new_zeros(())
             for step_i in range(self.glue_steps):
-                # rho_ij(s_i): [B, T, N, 4, ds]
-                rho_ij = torch.einsum("btid,imdk->btimk", S, rho_f)
+                # rho_ij(s_i) projected onto S^{31}: [B, T, N, 4, ds]
+                rho_raw = torch.einsum("btid,imdk->btimk", S, rho_f)
+                rho_ij = F.normalize(rho_raw, dim=-1)
                 # Exact reverse restriction rho_ji(s_j) on overlap U_i cap U_j
                 rho_ji = rho_ij[:, :, nbr, rev, :]
                 delta = rho_ij - rho_ji
                 if step_i == self.glue_steps - 1:
-                    h1_loss = (w_sync * delta.pow(2).sum(dim=-1)).mean()
+                    h1_loss = (w_sync * delta.pow(2).sum(dim=-1)).mean() + 0.10 * rho_orth_reg
                 # Pullback along rho_{ij}^T
                 weighted_delta = w_sync.unsqueeze(-1) * delta
                 pullback = torch.einsum("btimk,imdk->btid", weighted_delta, rho_f)

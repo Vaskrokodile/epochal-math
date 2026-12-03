@@ -71,6 +71,7 @@ def generate_frontier_round_corpus(
         ("poly_eval", 6, "algebra"),
         ("poly_expand", 4, "algebra"),
         ("matrix_det2", 5, "algebra"),
+        ("taylor_coeff", 4, "calculus"),
         ("deriv_poly", 8, "calculus"),
         ("deriv_chain", 4, "calculus"),
         ("integral_def", 7, "calculus"),
@@ -165,11 +166,17 @@ def generate_frontier_round_corpus(
             tier = "arithmetic"
 
         elif kind == "gcd_euclid":
-            gb = rng.choice([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 22, 24])
-            a = gb * rng.randint(2, 24)
-            b = gb * rng.randint(2, 24)
-            if a == b:
-                continue
+            gb = rng.choice([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 22, 24, 32, 36, 44])
+            if rng.random() < 0.25:
+                # Exact divisibility case: a = k*b + 0 -> GCD = b!
+                b = gb * rng.randint(1, 6)
+                k_mul = rng.randint(2, 7)
+                a = b * k_mul
+            else:
+                a = gb * rng.randint(2, 24)
+                b = gb * rng.randint(2, 24)
+                if a == b:
+                    continue
             g, steps = _gcd_steps(a, b)
             prompt = f"Find gcd({a}, {b})."
             thought = "Euclidean algorithm: " + "; ".join(steps) + f". GCD = {g}."
@@ -320,12 +327,14 @@ def generate_frontier_round_corpus(
             c = r1 * r2
             disc = b * b - 4 * c
             sd = int(math.isqrt(disc))
+            num1, num2 = -b - sd, -b + sd
             b_str = f"+ {b}*x" if b >= 0 else f"- {-b}*x"
             c_str = f"+ {c}" if c >= 0 else f"- {-c}"
             prompt = f"Find the roots of x^2 {b_str} {c_str} = 0."
             thought = (
                 f"Discriminant D = ({b})^2 - 4*{c} = {b*b} - ({4*c}) = {disc}, sqrt(D) = {sd}. "
-                f"Roots = ({-b} - {sd})/2 = {r1} and ({-b} + {sd})/2 = {r2}. Vieta check: {r1}+{r2}={r1+r2}, {r1}*{r2}={c}."
+                f"Numerator 1: {-b} - {sd} = {num1} -> {num1}/2 = {r1}. "
+                f"Numerator 2: {-b} + {sd} = {num2} -> {num2}/2 = {r2}. Vieta: {r1}+{r2}={r1+r2}, {r1}*{r2}={c}."
             )
             ans = f"x = {r1}, {r2}"
             tier = "algebra"
@@ -370,6 +379,17 @@ def generate_frontier_round_corpus(
             thought = f"det = a*d - b*c = ({a})*({d}) - ({b})*({c}) = {a*d} - ({b*c}) = {det}."
             ans = str(det)
             tier = "algebra"
+
+        elif kind == "taylor_coeff":
+            a = rng.randint(2, 6)
+            k = rng.randint(2, 5)
+            num = a ** k
+            den = math.factorial(k)
+            frac = Fraction(num, den)
+            ans = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
+            prompt = f"Find the coefficient of x^{k} in the Maclaurin series of exp({a}*x)."
+            thought = f"Maclaurin series exp({a}*x) = sum ({a}*x)^n / n!. For n = {k}: {a}^{k}/{k}! = {num}/{den} = {ans}."
+            tier = "calculus"
 
         elif kind == "deriv_poly":
             a, n = rng.randint(1, 15), rng.randint(2, 7)

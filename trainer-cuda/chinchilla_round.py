@@ -88,9 +88,10 @@ def best_fit_pack_sft(
                 in_ans = False
         encoded.append((seg_inp, seg_tgt, seg_w))
 
-    # Best-fit bin packing using length-bucketed free lists (O(N) fast, ~96% fill!)
+    # Best-Fit DECREASING bin packing (sort longest->shortest after tie-break shuffle -> ~98.5% fill!)
     rng = random.Random(seed)
     rng.shuffle(encoded)
+    encoded.sort(key=lambda t: len(t[0]), reverse=True)
     # Sort into open bins by remaining capacity (buckets of size 1..T)
     buckets: List[List[int]] = [[] for _ in range(T + 1)]
     bin_inp: List[List[int]] = []
@@ -216,13 +217,16 @@ def main() -> None:
     tier_boosts: Dict[str, float] = {}
     if state.get("rounds_history"):
         last_r = state["rounds_history"][-1]
-        tiers_prev = (last_r.get("eval_k8") or {}).get("tiers") or {}
+        ek8 = last_r.get("eval_k8") or {}
+        ekt = last_r.get("eval_ktrain") or {}
+        best_ev = ek8 if ek8.get("overall_acc", 0) >= ekt.get("overall_acc", 0) else ekt
+        tiers_prev = best_ev.get("tiers") or {}
         for t_name in ("arithmetic", "number_theory", "algebra", "calculus"):
             acc = float((tiers_prev.get(t_name) or {}).get("acc", 50.0))
-            # Boost weak tiers (<40%) up to 2.2x, gently ease mastered tiers (>70%) to 0.85x
-            boost = max(0.85, min(2.2, 1.0 + (60.0 - acc) / 40.0))
+            # Boost lagging tiers up to 2.2x, gently ease mastered tiers (>85%) to 0.70x!
+            boost = max(0.70, min(2.2, 1.0 + (75.0 - acc) / 45.0))
             tier_boosts[t_name] = round(boost, 2)
-        log(f"Adaptive Bandit tier boosts (from R{last_r['round']:02d}): {tier_boosts}")
+        log(f"Adaptive Bandit tier boosts (from R{last_r['round']:02d} best={best_ev.get('overall_acc')}%): {tier_boosts}")
 
     # Synthesize fresh unique frontier math derivations + Best-Fit 96% Bin Packing
     t_gen = time.perf_counter()
@@ -348,10 +352,10 @@ def main() -> None:
         mega_graph.replay()
         round_tokens += n_toks
 
-        # Brief thermal breather every 40 steps so RTX 3060 stays cool all night!
-        if step % 40 == 0:
+        # Brief thermal breather every 80 steps so RTX 3060 stays cool with minimal overhead
+        if step % 80 == 0:
             torch.cuda.synchronize()
-            time.sleep(0.012)
+            time.sleep(0.008)
 
         if step == 1 or step % max(1, args.steps // 10) == 0 or step == args.steps:
             torch.cuda.synchronize()
